@@ -1333,7 +1333,7 @@ pub fn tick(m: &Mod) {
     }
 }
 
-fn bounds(m: &Mod, model: u64) -> Option<([f32; 8], [f32; 8])> {
+pub(crate) fn bounds(m: &Mod, model: u64) -> Option<([f32; 8], [f32; 8])> {
     use larp_mod_api::{Args, natives as n};
     let (mut lo, mut hi) = ([0f32; 8], [0f32; 8]);
     m.call(n::GET_MODEL_DIMENSIONS, &Args::new().u64(model).ptr(lo.as_mut_ptr()).ptr(hi.as_mut_ptr()))?;

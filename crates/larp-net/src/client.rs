@@ -676,7 +676,14 @@ impl Client {
 
     /// Asks for a shared object here; it comes back as [`Event::Object`], ours.
     pub fn spawn_object(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32) {
-        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Spawn { kind, model, pos, heading }));
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Spawn { kind, model, pos, heading, auto_place: false }));
+    }
+
+    /// The point ahead is provisional; only the owner knows the loaded dimensions.
+    pub fn spawn_car_ahead(&self, model: u64, pos: [f32; 3], heading: f32) {
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Spawn {
+            kind: ObjectKind::Vehicle, model, pos, heading, auto_place: true,
+        }));
     }
 
     /// Shares an entity our game has (an NPC): it comes back as
@@ -1251,7 +1258,7 @@ mod order_tests {
         assert!(v.voice.is_empty());
         assert!(v.states.is_empty() && v.poses.is_empty());
 
-        let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+        let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
             tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         v.objects.insert(id, object);
         v.heard_motion(id, high, true);
@@ -1268,7 +1275,7 @@ mod order_tests {
         use crate::proto::VehicleLights;
         let mut v = View::default();
         let id = 9;
-        let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+        let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
             tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
@@ -1296,7 +1303,7 @@ mod order_tests {
         use crate::proto::VehicleLights;
         let mut v = View::default();
         let id = 9;
-        let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+        let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
             tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
@@ -1403,7 +1410,7 @@ mod order_tests {
         use crate::proto::RADIO_ENABLED;
 
         let (id, old, new) = (40, 2, 3);
-        let car = |owner| NetObject { id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+        let car = |owner| NetObject { auto_place: false, id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
             tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         // As the server hands it on and the receive loop takes `ServerMsg::Object`.
         let hand_over = |v: &mut View, owner| {
@@ -1457,7 +1464,7 @@ mod order_tests {
         use crate::proto::RADIO_ENABLED;
 
         let (id, a_id, b_id) = (41, 2, 3);
-        let mut car = NetObject { id, owner: a_id, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
+        let mut car = NetObject { auto_place: false, id, owner: a_id, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
             tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
         let (first, second, theirs) = (station(0xA1), station(0xA2), station(0xB));
@@ -1562,7 +1569,7 @@ mod old_server_tests {
         let endpoint = rt.block_on(async { quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()) }).unwrap();
         let at = endpoint.local_addr().unwrap();
         let objects: Vec<NetObject> = (1..=9_000)
-            .map(|id| NetObject {
+            .map(|id| NetObject { auto_place: false,
                 id,
                 owner: 1,
                 kind: ObjectKind::Vehicle,

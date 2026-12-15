@@ -321,6 +321,9 @@ impl Impact {
 /// leaves or goes far from it, or to a player close to it who asks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetObject {
+    /// Relative request, not a real pose until the first owner publishes one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_place: bool,
     pub id: u32,
     pub owner: u32,
     pub kind: ObjectKind,
@@ -535,6 +538,7 @@ impl NetObject {
 
     pub(crate) fn assign_owner(&mut self, next: u32) {
         if self.owner != next {
+            self.auto_place = false;
             self.owner = next;
             self.owner_epoch = self.owner_epoch.wrapping_add(1);
             self.paint_epoch = self.paint_epoch.map(|v| v.wrapping_add(1).max(1));
@@ -719,7 +723,9 @@ pub enum ClientMsg {
     Died { killer: Option<u32>, weapon: u64 },
     Respawned,
     /// Make a shared object here, ours.
-    Spawn { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32 },
+    Spawn { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_place: bool },
     /// Share an entity our game has already (an NPC of ours): it becomes a
     /// shared object, ours, whose [`NetObject::tag`] is `tag` (ours to
     /// pick, to know it when it comes back).
@@ -2128,6 +2134,11 @@ mod vehicle_paint_tests {
         let mut object: NetObject = serde_json::from_str(old).unwrap();
         assert_eq!(object.paint_epoch, None);
         assert_eq!(object.paint, None);
+        let legacy = serde_json::to_string(&object).unwrap();
+        assert!(!legacy.contains("auto_place"));
+        assert!(!serde_json::from_str::<NetObject>(&legacy).unwrap().auto_place);
+        object.auto_place = true;
+        assert!(serde_json::from_str::<NetObject>(&serde_json::to_string(&object).unwrap()).unwrap().auto_place);
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!object.cache_paint(2, 0, 77, paint));
         object.paint_epoch = Some(1);
@@ -2137,6 +2148,16 @@ mod vehicle_paint_tests {
         struct LegacyObject { id: u32, owner: u32 }
         let legacy: LegacyObject = serde_json::from_value(data).unwrap();
         assert_eq!((legacy.id, legacy.owner), (8, 2));
+    }
+
+    #[test]
+    fn spawn_defaults_to_exact_coordinates_on_legacy_messages() {
+        let request = ClientMsg::Spawn { model: 42, pos: [0.; 3], heading: 0.,
+            kind: ObjectKind::Vehicle, auto_place: false };
+        let old = serde_json::to_string(&request).unwrap();
+        assert!(!old.contains("auto_place"));
+        assert!(matches!(serde_json::from_str::<ClientMsg>(&old).unwrap(),
+            ClientMsg::Spawn { auto_place: false, .. }));
     }
 
     #[test]
@@ -2154,7 +2175,7 @@ mod vehicle_paint_tests {
 
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
-        let mut o = NetObject { id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
+        let mut o = NetObject { auto_place: true, id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
             pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
@@ -2163,6 +2184,7 @@ mod vehicle_paint_tests {
         assert!(o.cache_paint(2, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 77, paint));
         o.assign_owner(3);
+        assert!(!o.auto_place);
         o.assign_owner(2);
         o.assign_owner(2);
         assert_eq!(o.paint, Some(paint));
@@ -2269,7 +2291,7 @@ mod vehicle_paint_tests {
         assert_eq!(ordered[1], (VEHICLE_LOOKS_SLOT_LIVERY, 0xBBBB));
 
         // Parked vehicle: accepts looks, never populates legacy manual-only paint.
-        let mut parked = NetObject {
+        let mut parked = NetObject { auto_place: false,
             id: 12,
             owner: 2,
             kind: ObjectKind::Vehicle,
@@ -2322,7 +2344,7 @@ mod vehicle_paint_tests {
         assert_eq!(parked.cache_looks(3, VehicleLooks { version: 3, preset: 0x22, ..v2 }), LooksCacheResult::Updated);
 
         // Moving traffic driver Ped carries its vehicle's model in `looks.model`.
-        let mut npc = NetObject {
+        let mut npc = NetObject { auto_place: false,
             id: 20,
             owner: 4,
             kind: ObjectKind::Ped,

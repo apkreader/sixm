@@ -19,6 +19,8 @@ use larp_net::{Client, EntityRef, Impact, ImpactKind, PlayerState, View};
 use crate::puppets::{self, Slot};
 use crate::world;
 
+mod spawn_place;
+
 const SEND_EVERY: Duration = Duration::from_millis(50);
 
 /// When a car's state sent at `now` counts as sent, for the next to be due
@@ -526,7 +528,7 @@ pub fn spawn_car(m: &Mod, client: &Client, model: u64, ahead: f32) -> Result<Str
     let heading = world::heading(m, player).unwrap_or(0.0);
     let r = heading.to_radians();
     let pos = [at.x - r.sin() * ahead, at.y + r.cos() * ahead, at.z];
-    client.spawn_object(larp_net::ObjectKind::Vehicle, model, pos, heading);
+    client.spawn_car_ahead(model, pos, heading);
     Ok(format!("asked the server for a shared car ({model:x}) at ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]))
 }
 
@@ -669,7 +671,7 @@ pub(crate) fn tick_own(m: &Mod, client: &Client, view: &View, id: u32) {
 #[test]
 fn only_our_own_asked_for_cars_near_us_are_made_mid_teleport() {
     use larp_net::{NetObject, ObjectKind};
-    let car = |id, owner, tag, x| NetObject { id, kind: ObjectKind::Vehicle, tag, owner, model: 1,
+    let car = |id, owner, tag, x| NetObject { auto_place: false, id, kind: ObjectKind::Vehicle, tag, owner, model: 1,
         pos: [x, 0.0, 0.0], heading: 0.0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
     let mut ped = car(5, 1, 0, 0.0);
     ped.kind = ObjectKind::Ped;
@@ -1075,6 +1077,30 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             objects().by_id.insert(*id, l);
             continue;
         }
+        // Only a fresh, relative request. Explicit race grids, transfers,
+        // issued tickets and existing cars must never be repositioned.
+        let at = if net.auto_place && manual(net) && net.owner_epoch == 0 && !l.bound
+            && l.granted_at.is_none() && state.is_none() && matches!(l.slot, Slot::None)
+        {
+            if net.owner != me || l.blocked_until.is_some_and(|t| Instant::now() < t)
+                || !puppets::vehicle_turn_open(key, background) || !world::load_model(m, net.model)
+            {
+                l.doing = "waiting for initial vehicle placement";
+                objects().by_id.insert(*id, l);
+                continue;
+            }
+            let Some(spot) = player.and_then(|p| spawn_place::place(m, p, net.model, at, heading)) else {
+                l.blocked_until = Some(Instant::now() + Duration::from_millis(300));
+                l.doing = "waiting for model bounds or ground";
+                if !l.waited && l.received.elapsed() >= SPAWN_NOTICE {
+                    crate::ui::notify(m, &format!("SixM: waiting for safe ground for car #{id}."), 5400);
+                    l.waited = true;
+                }
+                objects().by_id.insert(*id, l);
+                continue;
+            };
+            spot
+        } else { at };
         // Its spot is searched only when it may be asked for now
         // (puppets::vehicle_turn_open): drive_slot turns it away otherwise.
         if matches!(l.slot, Slot::None) && crate::low_fps::span("car_gate", || puppets::vehicle_turn_open(key, background)) {
@@ -1445,7 +1471,7 @@ mod spawn_tests {
     }
     #[test]
     fn manual_vehicles_run_before_parked_traffic() {
-        let entry = |id, kind, tag| NetObject { id, kind, tag, owner: 1, model: 123,
+        let entry = |id, kind, tag| NetObject { auto_place: false, id, kind, tag, owner: 1, model: 123,
             pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
         let objects = BTreeMap::from([
             (1, entry(1, ObjectKind::Vehicle, PARKED_TAG | 1)),

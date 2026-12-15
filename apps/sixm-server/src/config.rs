@@ -24,6 +24,8 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("voice/ui/index.html", include_str!("../resources/voice/ui/index.html")),
     ("voice/ui/voicemap.css", include_str!("../resources/voice/ui/voicemap.css")),
     ("voice/ui/voicemap.js", include_str!("../resources/voice/ui/voicemap.js")),
+    ("voice/ui/voicelist.css", include_str!("../resources/voice/ui/voicelist.css")),
+    ("voice/ui/voicelist.js", include_str!("../resources/voice/ui/voicelist.js")),
     ("weapons/resource.toml", include_str!("../resources/weapons/resource.toml")),
     ("weapons/server.luau", include_str!("../resources/weapons/server.luau")),
     ("weapons/client.luau", include_str!("../resources/weapons/client.luau")),

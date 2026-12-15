@@ -522,14 +522,14 @@ impl Hub {
         gone
     }
 
-    fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32) -> (String, Option<ServerMsg>) {
+    fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, auto_place: bool) -> (String, Option<ServerMsg>) {
         if self.objects.values().filter(|o| o.owner == id && !ambient(o)).count() >= MAX_OBJECTS_EACH {
             bump(&mut self.object_window.spawn_cap, kind);
             return (format!("#{id} has {MAX_OBJECTS_EACH} objects already"), None);
         }
         let oid = self.next_object;
         self.next_object += 1;
-        let object = NetObject { id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, looks: None };
+        let object = NetObject { auto_place: auto_place && kind == ObjectKind::Vehicle, id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, looks: None };
         self.objects.insert(oid, object.clone());
         bump(&mut self.object_window.spawn_ok, kind);
         (format!("#{id} made object {oid} ({kind:?} {model:x})"), Some(ServerMsg::Object { object }))
@@ -610,7 +610,8 @@ impl Hub {
         let mine: Vec<u32> = self.objects.values().filter(|o| o.owner == id).map(|o| o.id).collect();
         let (mut handed, mut removed) = (Vec::new(), Vec::new());
         for oid in mine {
-            if self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid) { self.remove_object(oid); removed.push(oid); continue; }
+            // There is no safe position to hand over until the first owner reports one.
+            if self.objects[&oid].auto_place || (self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid)) { self.remove_object(oid); removed.push(oid); continue; }
             let at = self.objects[&oid].pos;
             let reach = match &self.objects[&oid] {
                 o if o.kind == ObjectKind::Ped => PED_HANDOVER,
@@ -914,6 +915,27 @@ fn newer_share_tag(class: usize, last: Option<u32>, tag: u32) -> bool {
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+// Bound the first pose before switching from the provisional seed to
+// a coordinate that will be published reliably and used by late joiners.
+fn initial_pose(seed: [f32; 3], model: u64, state: &PlayerState) -> bool {
+    model == state.vehicle && state.heading.is_finite() && state.pos.iter().all(|v| v.is_finite())
+        && dist(seed, state.pos) <= 320.
+}
+
+#[test]
+fn first_relative_pose_is_the_requested_vehicle_near_its_seed() {
+    let mut state = PlayerState { vehicle: 42, pos: [20., 8., 4.], ..PlayerState::default() };
+    assert!(initial_pose([0.; 3], 42, &state));
+    assert!(!initial_pose([0.; 3], 43, &state));
+    state.heading = f32::NAN;
+    assert!(!initial_pose([0.; 3], 42, &state));
+    state.heading = 0.;
+    for x in [f32::NAN, f32::INFINITY, 330.] {
+        state.pos[0] = x;
+        assert!(!initial_pose([0.; 3], 42, &state));
+    }
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -1338,7 +1360,7 @@ impl Handle {
             let (at, r) = (p.pos?, p.heading.to_radians());
             ([at[0] - r.sin() * ahead, at[1] + r.cos() * ahead, at[2]], p.heading)
         };
-        let (said, msg) = object_msg(&self.hub, owner, ClientMsg::Spawn { kind: ObjectKind::Vehicle, model, pos, heading });
+        let (said, msg) = object_msg(&self.hub, owner, ClientMsg::Spawn { auto_place: true, kind: ObjectKind::Vehicle, model, pos, heading });
         (self.log)(said);
         let msg = msg?;
         let ServerMsg::Object { object } = &msg else { return None };
@@ -1585,7 +1607,7 @@ async fn keep(shared: Shared, log: Log) {
                     }
                     continue;
                 }
-                if o.street.is_some() && !h.object_relays.contains_key(&id) {continue}
+                if o.auto_place || (o.street.is_some() && !h.object_relays.contains_key(&id)) {continue}
                 let owner_far = owner_at.is_some_and(|p| dist(p, o.pos) > HANDOVER_FAR);
                 if !owner_far || owner_driving(&h, o) || (h.grants.contains_key(&id)
                     && h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(id)
@@ -1912,7 +1934,7 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
     let mut h = hub(shared);
     let result = match msg {
-        ClientMsg::Spawn { kind, model, pos, heading } => h.spawn_object(id, kind, model, pos, heading),
+        ClientMsg::Spawn { kind, model, pos, heading, auto_place } => h.spawn_object(id, kind, model, pos, heading, auto_place),
         ClientMsg::Share { kind, model, pos, heading, tag } => {
             // Reliable Share commands carry a client-generated serial, not a
             // model-based identity. A retry/replay must not allocate another
@@ -1941,7 +1963,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             let oid = h.next_object;
             h.next_object += 1;
-            let object = NetObject { id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
             h.objects.insert(oid, object.clone());
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
@@ -1950,7 +1972,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
         }
         ClientMsg::Take { object } => {
             let zone = h.zone_of(id);
-            if h.objects.get(&object).is_some_and(|o|o.street.is_some()) && !h.object_relays.contains_key(&object){return (String::new(),None);}
+            if h.objects.get(&object).is_some_and(|o|o.auto_place || (o.street.is_some() && !h.object_relays.contains_key(&object))){return (String::new(),None);}
             if h.objects.get(&object).is_some_and(|o|o.street.is_some()) && !h.peers.get(&id).is_some_and(|p|p.street_session.is_some()) {return (String::new(),None);}
             if h.objects.get(&object).is_some_and(|o| h.zone_of(o.owner) != zone) {
                 return (String::new(), None);
@@ -2776,7 +2798,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         h.peers.get_mut(&id).unwrap().last_enroll=request;
                         let oid=h.next_object;
                         h.next_object+=1;
-                        let object=NetObject{id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
+                        let object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
                             parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None};
                         h.objects.insert(oid,object.clone());
                         // Nothing is visible to observers until the original handle has produced a real baseline.
@@ -3021,11 +3043,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             // each later Welcome undecodable, so nobody could join.
                             if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
                                 || !state.pos.iter().all(|v| v.is_finite()) || !state.heading.is_finite()
-                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id && (o.street.is_none() || state.vehicle==o.model)) {
+                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id
+                                    && (!o.auto_place || initial_pose(o.pos, o.model, &state))
+                                    && (o.street.is_none() || state.vehicle==o.model)) {
                                 None
                             } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
                                 state.seq = seq;
                                 let o = h.objects.get_mut(&oid).expect("registered object");
+                                let placed = std::mem::take(&mut o.auto_place);
                                 o.pos = state.pos;
                                 o.heading = state.heading;
                                 let street=o.street.is_some();
@@ -3037,7 +3062,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                         else { &mut h.object_window.pedestrian_updates };
                                     *n = n.saturating_add(1);
                                 }
-                                if street && first {h.tell_zone(h.zone_of(id),id,&ServerMsg::Object{object:h.objects[&oid].clone()});}
+                                // Release waiting replicas even when the first datagram is lost.
+                                if placed || (street && first) {
+                                    h.tell_zone(h.zone_of(id), if placed { 0 } else { id },
+                                        &ServerMsg::Object { object: h.objects[&oid].clone() });
+                                }
                                 let says = Some(said(&state));
                                 let changed = h.object_relays.get_mut(&oid)
                                     .is_some_and(|r| std::mem::replace(&mut r.said, says) != says);
@@ -3139,7 +3168,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
-    let all: Vec<_> = (0..4992u32).map(|i| NetObject {
+    let all: Vec<_> = (0..4992u32).map(|i| NetObject { auto_place: false,
         id: i + 1, owner: i / 208 + 1, kind: if i % 208 < 96 { ObjectKind::Ped } else { ObjectKind::Vehicle },
         model: 1234567890123456789, pos: [i as f32, 2.125, 3.375], heading: 179.625, tag: 0,
         parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,

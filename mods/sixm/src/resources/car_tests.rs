@@ -423,7 +423,7 @@ fn a_shared_car_is_the_drivers_only_while_it_is_theirs() {
     let (vm, shared, _m) = script("garage");
     // A shared car this game has bound, which the server says is `owner`'s.
     let car = [9020, 2];
-    let object = |owner: u32| NetObject {
+    let object = |owner: u32| NetObject { auto_place: false,
         id: 9020,
         owner,
         kind: ObjectKind::Vehicle,

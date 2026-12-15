@@ -61,6 +61,10 @@ impl Hub {
         let ids: Vec<_> = self.grants.keys().copied().collect();
         for id in ids {
             let o = &self.objects[&id];
+            if o.auto_place && o.owner == leaving.0 {
+                self.erase_car(id, zone, leaving.0);
+                continue;
+            }
             let change = self.grants.get_mut(&id).unwrap()
                 .leave(leaving, o.owner, zone, id, o.model, &riders, now);
             match change {
@@ -102,6 +106,32 @@ impl Hub {
 /// racer is still at the organizer, 100 m off (30 m before 2026-12-14).
 pub const PLACE_REACH: f32 = 150.;
 
+fn spawn_origin(at: [f32; 3], heading: f32, place: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32, bool)> {
+    let (pos, heading) = match place {
+        Some((pos, heading)) => {
+            let (dx, dy, dz) = (pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]);
+            if (dx * dx + dy * dy + dz * dz).sqrt() > PLACE_REACH || !heading.is_finite() { return None; }
+            (pos, heading.rem_euclid(360.))
+        }
+        None => {
+            let (sin, cos) = heading.to_radians().sin_cos();
+            ([at[0] - sin * 5., at[1] + cos * 5., at[2]], heading)
+        }
+    };
+    if !heading.is_finite() || !pos.iter().all(|x| x.is_finite()) { return None; }
+    Some((pos, heading, place.is_none()))
+}
+
+#[test]
+fn a_race_grid_point_is_exact_even_if_identical_to_the_default() {
+    let start = [12., 7., 1.];
+    let (seed, heading, automatic) = spawn_origin(start, 0., None).unwrap();
+    assert_eq!((seed, heading, automatic), ([12., 12., 1.], 0., true));
+    assert_eq!(spawn_origin(start, 0., Some((seed, heading))), Some((seed, heading, false)));
+    // Beyond the reach (PLACE_REACH) of the start: refused.
+    assert!(spawn_origin(start, 0., Some(([12., 7. + PLACE_REACH + 1., 1.], heading))).is_none());
+}
+
 impl Handle {
     /// Opt-in only. Keep the same lock through pose lookup, allocation,
     /// registration and publication. Never clear old cars on a failed spawn.
@@ -118,20 +148,9 @@ impl Handle {
         if model == 0 || !p.announced || p.conn.close_reason().is_some() { return None; }
         let (holder, zone) = ((id, p.conn.stable_id()), p.zone);
         let (at, heading) = (p.pos?, p.heading);
-        let (pos, heading) = match place {
-            Some((pos, heading)) => {
-                let (dx, dy, dz) = (pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]);
-                if (dx * dx + dy * dy + dz * dz).sqrt() > PLACE_REACH || !heading.is_finite() { return None; }
-                (pos, heading.rem_euclid(360.))
-            }
-            None => {
-                let (sin, cos) = heading.to_radians().sin_cos();
-                ([at[0] - sin * 5., at[1] + cos * 5., at[2]], heading)
-            }
-        };
-        if !pos.iter().all(|x| x.is_finite()) { return None; }
+        let (pos, heading, auto_place) = spawn_origin(at, heading, place)?;
         let old = h.held(instance, holder);
-        let (said, msg) = h.spawn_object(id, ObjectKind::Vehicle, model, pos, heading);
+        let (said, msg) = h.spawn_object(id, ObjectKind::Vehicle, model, pos, heading, auto_place);
         let Some(ServerMsg::Object { object }) = msg else { return None };
         let oid = object.id;
         h.grants.insert(oid, Grant { instance: instance.clone(), holder });

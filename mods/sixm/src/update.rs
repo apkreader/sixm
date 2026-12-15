@@ -18,7 +18,7 @@ use larp_net::update::{Checked, FROM, Failure, Validator, check};
 mod policy;
 
 /// This build. Raised for every release: only a higher one replaces it.
-pub const BUILD: u32 = 191;
+pub const BUILD: u32 = 192;
 /// The release key's public half.
 const KEY: &str = larp_net::update::RELEASE_KEY;
 
