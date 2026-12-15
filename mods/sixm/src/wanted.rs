@@ -1,5 +1,5 @@
 //! Vehicle occupants share stars when both sides negotiate SHARED_WANTED.
-//! The title owns the pursuit and its end. Never clear stars or lift the cap.
+//! The title handles escape. A Free Roam respawn starts a new life without stars.
 //! Raise native signature: Kerosene, https://kerosene.gg/research/player/wanted-level/
 use crate::{objects, puppets, world};
 use larp_mod_api::{Guid, Mod, script};
@@ -56,6 +56,15 @@ impl Sharing {
             checked: None,
             sent: None,
             handled: None,
+        }
+    }
+
+    pub(crate) fn respawned(&mut self, m: &Mod, player: Guid, view: &View) {
+        // Never carry an unconsumed offer from the previous life into this one.
+        self.sent = None;
+        self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
+        if crate::story::free(m) {
+            script::player::clear_player_wanted_level(m, player);
         }
     }
 

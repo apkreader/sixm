@@ -49,6 +49,12 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `void SET_ENTITY_MAX_HEALTH(Entity entity, int health)` | A ped's health is capped regardless: max 10000 then SET_ENTITY_HEALTH 10000 read back 200 on a puppet. |
 | `void SET_ENTITY_ROTATION(Entity entity, Vector3 rotation, int rotationOrder, bool p5)` | Radians, like GET_ENTITY_ROTATION; the vector takes two slots. sixm's world::set_rotation takes degrees and converts. |
 
+## LAW
+
+| native | what we saw |
+|---|---|
+| `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)` | Tested in Free Roam with two players. The second player inherited the higher wanted level when they entered the same car. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/). |
+
 ## MISC
 
 | native | what we saw |

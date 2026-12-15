@@ -26,6 +26,7 @@ struct Title {
     loading: bool,
     resumes: u32,
     max_wanted: i32,
+    cleared_wanted: Vec<Vec<u64>>,
     world_applied: bool,
     bare: bool,
     filter: Option<(ScriptStartFn, usize)>,
@@ -46,6 +47,7 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::IS_SCREEN_FADED_IN => out[0] = (!t.loading).into(),
             n::PLAYER_PED_ID if !t.loading => out[..2].copy_from_slice(&[100, 200]),
             n::_REQUEST_STORY_RESUME => t.resumes += 1,
+            n::CLEAR_PLAYER_WANTED_LEVEL => t.cleared_wanted.push(args.to_vec()),
             n::GET_MAX_WANTED_LEVEL => out[0] = t.max_wanted as u64,
             n::SET_MAX_WANTED_LEVEL => t.max_wanted = args[0] as i32,
             n::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER => t.world_applied = true,
@@ -188,6 +190,11 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     loaded_again(&m);
     load_a_save(&m);
     assert!(script(MISSION) && active(&m) && must_switch(&m, false));
+    let mut sharing = crate::wanted::Sharing::new();
+    let player = larp_mod_api::game::player_ped(&m).unwrap();
+    let view = larp_net::View::default();
+    sharing.respawned(&m, player, &view);
+    TITLE.with_borrow(|t| assert!(t.cleared_wanted.is_empty(), "story owns its respawn"));
     // And online chosen again.
     prefer(&m, false).unwrap();
 
@@ -200,6 +207,13 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     TITLE.with_borrow(|t| {
         assert!(t.world_applied, "the connected world update was skipped");
         assert_eq!(t.max_wanted, 3, "Free Roam changed the title's wanted cap");
+    });
+
+    // A Free Roam respawn clears only our stars, even on an older server.
+    sharing.respawned(&m, player, &view);
+    TITLE.with_borrow(|t| {
+        assert_eq!(t.cleared_wanted, [vec![100, 200]]);
+        assert_eq!(t.max_wanted, 3);
     });
 
     let shops = crate::script_markers::joaat("worldshops");

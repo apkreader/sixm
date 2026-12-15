@@ -75,7 +75,7 @@
 | F1DA91BC5BD3E664 |  | slots `i i i` -> `-` |  | title+0x3e91c70 |
 | D83248EA117A958C |  | slots `i` -> `-` |  | title+0x3e91cd0 |
 | 6A7ECA88BD1256CE |  | slots `q q f` -> `-` |  | title+0x3e91d20 |
-| 88C97E5E37D82C5F | _RAISE_PLAYER_WANTED_LEVEL | void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level) | untested | Raises the local character's wanted level. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/). Unchecked in SixM. |
+| 88C97E5E37D82C5F | _RAISE_PLAYER_WANTED_LEVEL | void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level) | ours | Tested in Free Roam with two players. The second player inherited the higher wanted level when they entered the same car. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/). |
 | BD98CF676638B3A1 |  | slots `i` -> `-` |  | title+0x3e91e30 |
 | F0906FD6CFF109C4 |  | slots `i` -> `-` |  | title+0x3e91e80 |
 | A1AFF1EBFAAD1345 |  | slots `i i` -> `-` |  | title+0x3e91ed0 |

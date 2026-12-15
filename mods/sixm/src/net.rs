@@ -1418,7 +1418,7 @@ pub fn tick(m: &Mod) {
     let shared = objects::vehicles(&view);
     // Each part timed: a 7 s tick (2026-12-11) could not say which part.
     // Observe death, loss and respawn before draining any prior contact.
-    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view)));
+    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view, &mut n.wanted)));
     let mut aimed = None;
     let action = combat::action(m, client, body, &mut aimed);
     let (mut hits, throws) = crate::timed(m, "net/puppets", || puppets::fighting_tick(m, &view, local, &shared, action, firing, body.zip(aimed)));

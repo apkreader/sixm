@@ -1529,10 +1529,9 @@ pub mod law {
     pub const _SET_PED_LAW_BEHAVIOUR: u64 = 0x0e8bd0b87e6522a1;
     /// `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)`
     ///
-    /// Raises the local character's wanted level. Layout from the LAW catalog and Kerosene
-    /// (https://kerosene.gg/research/player/wanted-level/). Unchecked in SixM.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// Tested in Free Roam with two players. The second player inherited the higher wanted level when they
+    /// entered the same car. Layout from the LAW catalog and Kerosene
+    /// (https://kerosene.gg/research/player/wanted-level/).
     pub const _RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88c97e5e37d82c5f;
 }
 

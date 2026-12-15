@@ -535,7 +535,7 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
 }
 
 /// Every tick while connected: deaths, respawns, the world.
-pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
+pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::Sharing) -> Option<Guid> {
     let player = game::player_ped(m)?;
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
@@ -593,7 +593,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
     if changed { c.swing_edge = SwingEdge::default(); }
     drop(c);
     if notify { crate::ui::notify(&m, "sixm: respawned", 2000); }
-    if changed { puppets::local_changed(); }
+    if changed {
+        // Both instant resurrection and a later revival reach this edge.
+        if was_dead {
+            wanted.respawned(m, player, view);
+        }
+        puppets::local_changed();
+    }
     if let Some((loss, impact_seen)) = health_loss {
         // Engine damage flags persist; they are hints, not per-hit attribution.
         let flag = |native| m.call(native, &Args::new().guid(player)).map_or(-1, |r| i32::from(r.bool()));
