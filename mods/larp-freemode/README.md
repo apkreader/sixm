@@ -59,7 +59,8 @@ With larp's control file on (larp-mcp, or `run-larp.ps1 -Log`), send:
 
 - `mod freemode` shows what the mod has done: waiting, mission running (and whether the loading screen was seen), or free roam,
   plus how many mission starts it refused.
-- `mod threads` lists the scripts running. In free roam that's only `5b5eeffe` (`story000`).
+- `mod threads` lists running scripts. In Free Roam, `5b5eeffe` (`story000`)
+  can run alongside `9866af61` (`worldshops`) when the game requests a shop.
 
 The log notes each script start and each start a mod refused (`world: script … not started: a mod refused it`).
 
@@ -69,6 +70,9 @@ The log notes each script start and each start a mod refused (`world: script …
   the game reloads and carries on with the next story scene.
 - `story000` starts each mission as a script of its own. larp passes every script start to mods first, and a
   mod can refuse it.
+- The game can start `worldshops` with its own shop event. It handles multiple
+  shop types. Free Roam keeps this handler through reloads and still checks
+  all scripts it asks to start against the mission filter.
 - The opening mission (`72e73a29`) is what switches the world on: streaming, camera and drawing. Refuse it
   outright and you get a black screen. So the mod lets it start **once**, asks it to exit once it
   has taken the loading screen down (`GET_IS_LOADING_SCREEN_ACTIVE` seen true, then false for 0.5 s; at the

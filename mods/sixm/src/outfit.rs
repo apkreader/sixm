@@ -12,6 +12,8 @@ mod queue;
 mod variants;
 #[path = "outfit_hat.rs"]
 mod hat;
+#[path = "barber.rs"]
+mod barber;
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
 
@@ -697,12 +699,18 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
     let (fresh, back) = sent.1.hat.poll(m, ped, model);
     if !fresh && !back && sent.0.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) { return None; }
     sent.0 = Some(Instant::now());
-    let inv = worn(m,ped);
+    let mut inv = worn(m,ped);
     let inv_items = inv.as_ref().map(Vec::len);
     // Visible membership and exact colour are separate observations. Read
     // both from one bounded locked pass so they refer to the same records.
     let captured = variants::ordinary_records(ped,None)
         .and_then(|records| confirmed_render(records, |item| wearing(m,ped,item)));
+    // A cut may be visible before it appears in the inventory.
+    // On large looks merge_sources falls back to inventory alone, so keep
+    // confirmed cuts alongside it if they fit within the legacy limit.
+    if let (Some(items), Some((drawn, _))) = (&mut inv, &captured) {
+        barber::include_worn(model, items, drawn);
+    }
     let prior_off = if sent.1.sampled_ped==Some(ped) { &sent.1.off_evidence[..] } else { &[] };
     let (mut sample,off)=merge_sources(inv,captured.as_ref().map(|(ids,_)| ids.as_slice()),sent.1.last.as_deref(),prior_off,|id| variants::checked_wearing(ped,model,id));
     let drawn = captured.as_ref().map(|(ids,_)| ids.len());
@@ -1018,7 +1026,11 @@ mod tests {
         assert_eq!(wire.pairs.len(), WIRE_VARIANT_PAIRS);
         assert_eq!(wire.preset, preset);
 
-        // Relay through the unmodified 32-cap larp-net server and observer client.
+        check_relay([(captured_items, wire)]);
+    }
+
+    // Relay successive changes through a real server and a second client.
+    pub(super) fn check_relay(looks: impl IntoIterator<Item = (Vec<u32>, larp_net::proto::LookVariants)>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let options = larp_net::server::ServerOptions {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -1043,23 +1055,20 @@ mod tests {
             assert!(Instant::now() < wait_until, "clients did not join in time");
             std::thread::sleep(Duration::from_millis(10));
         };
-        sender.look_with_variants(captured_items.clone(), Some(wire.clone()));
-        let observed = loop {
-            let v = observer.view();
-            if v.looks.get(&sender_id) == Some(&captured_items)
-                && v.look_variants.get(&sender_id) == Some(&wire)
-            {
-                break v;
+        for (items, wire) in looks {
+            sender.look_with_variants(items.clone(), Some(wire.clone()));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let v = observer.view();
+                if v.looks.get(&sender_id) == Some(&items)
+                    && v.look_variants.get(&sender_id) == Some(&wire)
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "observer did not receive {items:?} with {wire:?}");
+                std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(
-                Instant::now() < wait_until,
-                "32-cap observer did not receive the full look with its variants and preset"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(observed.looks[&sender_id].len(), WIRE_ITEMS);
-        assert_eq!(observed.look_variants[&sender_id].pairs.len(), 32);
-        assert_eq!(observed.look_variants[&sender_id].preset, preset);
+        }
         sender.close();
         observer.close();
         drop(server);

@@ -132,6 +132,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `nui.rs`: Browser resource lifetimes and focus.
 - `objects.rs`: Shared object lifecycle.
 - `outfit.rs`: Clothing synchronisation.
+- `barber.rs` keeps visible hair and facial hair in large outfit updates.
 - `outfit_queue.rs`: Queued clothing application.
 - `pool.rs`: Local character pool reads.
 - `pose.rs`: Remote body poses.

@@ -2,6 +2,10 @@
 
 SixM's workspace specifies GPL-3.0-or-later. Read the [project licence](../../LICENSE).
 
+- The Free Roam shop handler was identified using LeonidaPedia's
+  [World Shops](https://www.leonidapedia.wiki/code/app?p=worldshops) index.
+  [Hair and facial hair item IDs](../../mods/sixm/src/barber.rs) were checked
+  against the [Kerosene wardrobe database](https://kerosene.gg/research/database/wardrobe/).
 - The native catalogue incorporates GTAVI-Native-Database material. See its [MIT licence](../../crates/larp-mod-api/natives/LICENSE) and the [generated reference](../../crates/larp-mod-api/natives/reference/README.md).
 - The game's own HUD notices ([game notice module](../../mods/sixm/src/game_notice.rs)) use the addresses, record sizes and field offsets of [VISE](https://github.com/letilav0/VISE)'s native Game UI bridge for build 1.0.2.1, by letilav0, under the [MIT licence](../../mods/sixm/VISE-LICENSE). The game's own prompts, interactions, list menu and the race display's look ([game prompt](../../mods/sixm/src/game_prompt.rs), [game interaction](../../mods/sixm/src/game_interaction.rs), [list menu](../../mods/sixm/src/list_menu.rs), [race HUD](../../mods/sixm/src/ui/race_hud.rs)) follow VISE too.
 - The list menu's natives and their arguments were also read from [vise-skate](https://github.com/xdyujx/vise-skate) by xdyujx, under the [MIT licence](../../mods/sixm/VISE-SKATE-LICENSE) (its plugin code; not its Apache-2.0 `runtime/`).

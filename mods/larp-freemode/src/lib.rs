@@ -11,9 +11,9 @@
 //! (streaming, the camera, the world's drawing); from a save, the scripts
 //! that load it (four on the save tried, 2026-12-07). So every script the
 //! story starts is let run until the world is up (the loading screen seen
-//! up, then down for a moment); then each is asked to exit, and every start
-//! after that is refused. The world runs on with only the story's thread,
-//! as it did after the opening mission. The story's mode also runs on the
+//! up, then down for a moment). The shop event handler may keep running
+//! or start later. Missions are asked to exit and cannot start again.
+//! The story's mode also runs on the
 //! title's bare content (lighter).
 //!
 //! **Story mode** is opt-in: with `story.txt` in the mod's data folder

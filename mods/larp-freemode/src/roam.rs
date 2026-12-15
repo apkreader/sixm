@@ -1,5 +1,5 @@
 //! Free roam: the story's scripts run until the world is up, then each is
-//! asked to exit, and every start after that is refused (how and why: the
+//! asked to exit, and later mission starts are refused (how and why: the
 //! notes of `mods/larp-freemode`). Shared by that mod and sixm, which runs it
 //! itself where the host loads no other mod than sixm (`sixm_host.dll`).
 
@@ -14,6 +14,9 @@ use super::markers;
 const OPENING_MISSION: u32 = 0x72E7_3A29;
 /// The story's own script (`story000`): never ended, never refused.
 const STORY: u32 = 0x5B5E_EFFE;
+/// joaat("worldshops"). The game supplies the shop and event arguments.
+/// Never launch it ourselves or extend this exception to missions it starts.
+const WORLD_SHOPS: u32 = 0x9866_AF61;
 
 const SCRIPT_THREAD_ITERATOR_RESET: u64 = 0x2327_97B2_C6C7_D147;
 const SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID: u64 = 0x817C_8283_C31C_04E9;
@@ -94,9 +97,9 @@ fn exit_after() -> Option<Duration> {
     std::env::var("LARP_FREEMODE_EXIT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs)
 }
 
-/// Scripts let start and run whenever (`LARP_FREEMODE_ALLOW`).
+/// Keep the game's shop handler through both startup and hot-reload sweeps.
 fn allowed(hash: u32) -> bool {
-    std::env::var("LARP_FREEMODE_ALLOW")
+    hash == WORLD_SHOPS || std::env::var("LARP_FREEMODE_ALLOW")
         .unwrap_or_default()
         .split(',')
         .filter_map(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())

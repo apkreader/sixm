@@ -89,6 +89,11 @@ a preference to stop voice altogether; `voice on` restores it.
   compatible clients. F9 `outfit` inspects yours; `outfit 12` inspects
   player 12's data. Neither changes your clothes.
 
+### Barber shops and salons
+
+In Free Roam, follow the game's prompts to sit down and choose a cut.
+SixM sends hair and facial hair changes with your outfit.
+
 ## Controls
 
 On Windows you can use the keyboard and controller at the same time.
