@@ -1554,6 +1554,52 @@ mod tests {
     }
 
     #[test]
+    fn wanted_stars_only_reach_other_seats_in_the_same_shared_vehicle() {
+        let (_rt, server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (driver, rider, nearby) = (join("driver"), join("rider"), join("nearby"));
+        let a = wait_for(&driver, |v| v.players.len() == 2).id.unwrap();
+        let b = id_of(&rider);
+        let c = id_of(&nearby);
+        assert_ne!(driver.view().mod_bits & world::SHARED_WANTED, 0);
+        driver.spawn_object(ObjectKind::Vehicle, 99, [0.; 3], 0.);
+        nearby.spawn_object(ObjectKind::Vehicle, 99, [1., 0., 0.], 0.);
+        let cars = wait_for(&rider, |v| v.objects.len() == 2).objects;
+        let car_of = |owner| cars.values().find(|o| o.owner == owner).unwrap().id;
+        let car = car_of(a);
+        let other = car_of(c);
+        let driving = PlayerState {
+            seq: 1, health: 100, seat: -1, vehicle: 99, seat_parent: car,
+            flags: flags::DRIVER | flags::IN_VEHICLE, ..Default::default()
+        };
+        driver.send_state(driving);
+        rider.send_state(PlayerState { seat: 0, flags: flags::IN_VEHICLE, ..driving });
+        nearby.send_state(PlayerState { seat_parent: other, ..driving });
+        let h = server.handle();
+        until(|| h.seat(a) == Some(Some((car, true))) && h.seat(b) == Some(Some((car, false)))
+            && h.seat(c) == Some(Some((other, true))));
+        // Reliable messages from a given connection are processed in order.
+        // The extra spawn lets us wait until both reports reached the server.
+        driver.report_wanted(car, 3);
+        driver.spawn_object(ObjectKind::Vehicle, 100, [0.; 3], 0.);
+        nearby.report_wanted(car, 6);
+        nearby.spawn_object(ObjectKind::Vehicle, 101, [0.; 3], 0.);
+        assert_eq!(wait_for(&rider, |v| v.objects.len() == 4).objects.len(), 4);
+        rider.report_wanted(car, 0);
+        let v = wait_for(&rider, |v| v.shared_wanted.is_some());
+        assert_eq!(v.shared_wanted.map(|(o, from, n, _)| (o, from, n)), Some((car, a, 3)));
+        assert!(nearby.view().shared_wanted.is_none());
+        assert!(driver.view().shared_wanted.is_none());
+        // A passenger can also pass a higher level to the driver.
+        rider.report_wanted(car, 4);
+        rider.spawn_object(ObjectKind::Vehicle, 102, [0.; 3], 0.);
+        assert_eq!(wait_for(&driver, |v| v.objects.len() == 5).objects.len(), 5);
+        driver.report_wanted(car, 3);
+        let v = wait_for(&driver, |v| v.shared_wanted.is_some());
+        assert_eq!(v.shared_wanted.map(|(o, from, n, _)| (o, from, n)), Some((car, b, 4)));
+    }
+
+    #[test]
     fn active_driver_keeps_vehicle_against_repeated_takes_until_exit() {
         let (_rt,_server,addr)=serve();
         let join=|n| Client::connect(&addr,n,Identity::generate().unwrap()).unwrap();

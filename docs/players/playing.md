@@ -39,6 +39,10 @@ still be hit. Offline and in Story Mode they pause as before.
 Free Roam hosts can limit new traffic and pedestrians. Cars already there
 leave naturally. Story Mode uses the game's normal amounts.
 
+In Free Roam, joining a shared vehicle can give you the highest wanted
+level among its occupants. This needs support from both clients and the
+server. Getting out leaves your stars in place. You can lose them normally.
+
 These controls assume the server runs the corresponding supplied resources.
 A host can choose a different chat, for example, or no spawn menu at all.
 

@@ -196,6 +196,7 @@ struct Net {
     client: Option<Client>,
     story_notice: Option<Instant>,
     send_gate: crate::takeoff::SenderThrottle,
+    wanted: crate::wanted::Sharing,
     seq: u32,
     /// A path being recorded: the file, when it started, points so far.
     record: Option<(std::fs::File, Instant, u32, String)>,
@@ -214,6 +215,7 @@ static NET: Mutex<Net> = Mutex::new(Net {
     progress: JoinProgress::Quiet,
     story_notice: None,
     send_gate: crate::takeoff::SenderThrottle::new(SEND_EVERY),
+    wanted: crate::wanted::Sharing::new(),
     seq: 0,
     record: None,
     server: None,
@@ -352,6 +354,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         puppets::unseen::reset();
         #[cfg(windows)]
         crate::rig::drive::session_end();
+        n.wanted = crate::wanted::Sharing::new();
         n.client = Some(client);
         CONNECTION.fetch_add(1, Ordering::Relaxed);
         n.story_notice = None;
@@ -1395,6 +1398,7 @@ pub fn tick(m: &Mod) {
         // throttle and re-anchor the cadence from now.
         n.send_gate.mark_sent(Instant::now(), state, takeoff_bypass && !due);
     }
+    let n = &mut *n;
     let Some(client) = n.client.as_ref() else { return };
     // Mid-teleport the game has enough to load: nothing of others' is made.
     // Only the car that travels goes on being shared.
@@ -1434,6 +1438,7 @@ pub fn tick(m: &Mod) {
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
+        n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
         // Bodies: each pose names its rig and goes only on a puppet of the

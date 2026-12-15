@@ -1527,6 +1527,13 @@ pub mod law {
     pub const _SET_CUSTOM_LAW_DISPATCH_RESPONSE: u64 = 0x668d3d67ff63065d;
     /// `void _SET_PED_LAW_BEHAVIOUR(Entity p0, int p1)`
     pub const _SET_PED_LAW_BEHAVIOUR: u64 = 0x0e8bd0b87e6522a1;
+    /// `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)`
+    ///
+    /// Raises the local character's wanted level. Layout from the LAW catalog and Kerosene
+    /// (https://kerosene.gg/research/player/wanted-level/). Unchecked in SixM.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88c97e5e37d82c5f;
 }
 
 /// The `LOCALIZATION` namespace.
@@ -6114,6 +6121,7 @@ pub use ped::_PED_WAS_KILLED_BY_HEADSHOT;
 pub use entity::_PIN_MAP_ENTITY;
 pub use audio::_PLAY_SOUND_FROM_SCRIPTED_PED_AMBIENT_SPEECH;
 pub use misc::_QUEUE_SAVEGAME_OPERATION;
+pub use law::_RAISE_PLAYER_WANTED_LEVEL;
 pub use camera::_REACTIVATE_PED_HEADSHOT_EXECUTE_SLOWCAM;
 pub use weapon::_REFILL_AMMO_IN_CURRENT_PED_WEAPON;
 pub use ped::_REGISTER_HATED_TARGETS_IN_AREA;
@@ -6958,6 +6966,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("LAW", "_REPORT_CRIME", 0xf787567009fc7988),
     ("LAW", "_SET_CUSTOM_LAW_DISPATCH_RESPONSE", 0x668d3d67ff63065d),
     ("LAW", "_SET_PED_LAW_BEHAVIOUR", 0x0e8bd0b87e6522a1),
+    ("LAW", "_RAISE_PLAYER_WANTED_LEVEL", 0x88c97e5e37d82c5f),
     ("LOCALIZATION", "GET_CURRENT_LANGUAGE", 0x397ca033246e825a),
     ("MAP", "BLIP_ADD_FOR_COORDS", 0x09692ffdaab262ac),
     ("MAP", "BLIP_ADD_FOR_ENTITY", 0x2591839edc08b3d0),

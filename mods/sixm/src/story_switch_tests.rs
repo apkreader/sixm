@@ -25,6 +25,8 @@ struct Title {
     at: usize,
     loading: bool,
     resumes: u32,
+    max_wanted: i32,
+    world_applied: bool,
     bare: bool,
     filter: Option<(ScriptStartFn, usize)>,
     said: Vec<String>,
@@ -44,6 +46,9 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::IS_SCREEN_FADED_IN => out[0] = (!t.loading).into(),
             n::PLAYER_PED_ID if !t.loading => out[..2].copy_from_slice(&[100, 200]),
             n::_REQUEST_STORY_RESUME => t.resumes += 1,
+            n::GET_MAX_WANTED_LEVEL => out[0] = t.max_wanted as u64,
+            n::SET_MAX_WANTED_LEVEL => t.max_wanted = args[0] as i32,
+            n::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER => t.world_applied = true,
             0x2327_97B2_C6C7_D147 => t.at = 0,
             0x817C_8283_C31C_04E9 => {
                 out[0] = t.threads.get(t.at).map_or(0, |x| x.0).into();
@@ -189,6 +194,14 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     switch(&m, false);
     run(&m, "the story's scripts ended", || hashes() == [STORY000]);
     assert!(!script(MISSION), "a mission started in free roam");
+    // A connected Free Roam tick must leave the title's wanted cap alone.
+    TITLE.with_borrow_mut(|t| t.max_wanted = 3);
+    crate::combat::apply_world(&m, &larp_net::View::default());
+    TITLE.with_borrow(|t| {
+        assert!(t.world_applied, "the connected world update was skipped");
+        assert_eq!(t.max_wanted, 3, "Free Roam changed the title's wanted cap");
+    });
+
     let shops = crate::script_markers::joaat("worldshops");
     assert!(script(shops), "the game's own shop event was refused");
     assert!(!script(MISSION), "shop activity must not admit a mission");

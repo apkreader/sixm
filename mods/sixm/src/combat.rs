@@ -134,8 +134,6 @@ struct Combat {
     swings_missed: u32,
     /// When the AI's melee damage was last set to none.
     ai_damage_off_at: Option<Instant>,
-    /// The game's max wanted level before we set it to 0 (put back on disconnect).
-    wanted_before: Option<i32>,
     health_trace: HealthTrace,
     /// The resources that asked to keep us down (`health.hold`).
     holds: Holds,
@@ -163,7 +161,6 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     swings_replayed: 0,
     swings_missed: 0,
     ai_damage_off_at: None,
-    wanted_before: None,
     health_trace: HealthTrace { previous: None, last_logged: None },
     holds: Holds(Vec::new()),
 });
@@ -191,18 +188,13 @@ pub fn reset() {
     c.health_trace = HealthTrace::default();
 }
 
-/// Disconnected: the game's AI does melee damage again, and the police
-/// come as before.
+/// On disconnect, restore the title's AI melee damage.
 pub fn disconnected(m: &Mod) {
     combat().swing_edge = SwingEdge::default();
     combat().holds = Holds::default();
     if combat().weather.release() { world::set_weather(m, 0); }
     world::ai_melee_damage(m, None);
     crate::protection::drain(m);
-    let prior = combat().wanted_before.take();
-    if let Some(level) = prior {
-        world::set_max_wanted(m, level);
-    }
     combat().ai_damage_off_at = None;
 }
 
@@ -959,34 +951,26 @@ impl LocalWeather {
 }
 
 /// Keeps this game's clock, weather and ambient in step with the server's.
-fn apply_world(m: &Mod, view: &View) {
+pub(crate) fn apply_world(m: &Mod, view: &View) {
     // Not while the game loads (a connection made at the loading screen
     // waits, as puppets and objects do). Deaths are still watched: a death
     // may fade the screen out.
     if !world::screen_faded_in(m) {
         return;
     }
-    // The story has its own AI, police, clock and weather.
+    // The story has its own AI, clock and weather.
     if crate::story::active(m) {
         if combat().weather.release() { world::set_weather(m, 0); }
         combat().applied = None;
         return;
     }
-    // Only players' hits do damage while connected (see the module's doc).
+    // Suppress duplicate melee damage from puppets. The title still handles wanted levels.
     {
         let mut c = combat();
         if c.ai_damage_off_at.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
             c.ai_damage_off_at = Some(Instant::now());
             drop(c);
             world::ai_melee_damage(m, Some(0.0));
-            // Players are peds here: hitting one would be a crime. No
-            // wanted level while connected (the game's max is put back after).
-            if combat().wanted_before.is_none() {
-                let before = world::max_wanted(m).unwrap_or(5);
-                combat().wanted_before = Some(before);
-            }
-            world::set_max_wanted(m, 0);
-
         }
     }
     let Some(w) = view.world_now() else { return };

@@ -2635,6 +2635,12 @@ pub mod law {
     pub fn set_ped_law_behaviour(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
         m.call(crate::natives::law::_SET_PED_LAW_BEHAVIOUR, &Args::new().guid(p0).int(p1)).map(|_| ())
     }
+    /// `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn raise_player_wanted_level(m: &Mod, ped: Guid, level: i32) -> Option<()> {
+        m.call(crate::natives::law::_RAISE_PLAYER_WANTED_LEVEL, &Args::new().guid(ped).int(level)).map(|_| ())
+    }
 }
 
 /// The `LOCALIZATION` namespace.

@@ -1463,12 +1463,3 @@ pub fn block_events(m: &Mod, ped: Guid, block: bool) {
 #[cfg(test)]
 #[path = "world_retirement_tests.rs"]
 mod retirement_tests;
-
-/// The most wanted the player can get (`GET_MAX_WANTED_LEVEL`).
-pub fn max_wanted(m: &Mod) -> Option<i32> {
-    m.call(n::GET_MAX_WANTED_LEVEL, &Args::new()).map(|r| r.int())
-}
-
-pub fn set_max_wanted(m: &Mod, level: i32) {
-    m.call(n::SET_MAX_WANTED_LEVEL, &Args::new().int(level));
-}

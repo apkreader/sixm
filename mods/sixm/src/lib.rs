@@ -142,6 +142,7 @@ mod vehtrace;
 mod street;
 mod spawn_trace;
 mod walk;
+mod wanted;
 mod world;
 mod nameplates;
 mod chat_ids;

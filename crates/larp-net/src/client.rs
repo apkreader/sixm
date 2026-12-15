@@ -124,6 +124,8 @@ pub struct View {
     /// True when the server advertised full [`crate::VehicleLooks`] support in Welcome.
     pub vehicle_looks: bool,
     pub mod_bits:u32,
+    /// Shared car, other occupant, stars, receipt time. Expires on the client.
+    pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub map_snapshot:crate::world::Mirror,
     pub id: Option<u32>,
     /// Everyone else, by id.
@@ -616,6 +618,13 @@ impl Client {
         let _ = self.cmd.send(Cmd::Radio(target, seq, radio));
     }
 
+    /// Only peers that negotiated this feature can decode the message.
+    pub fn report_wanted(&self, object: u32, level: u8) {
+        if level <= 6 && lock(&self.view).mod_bits & crate::world::SHARED_WANTED != 0 {
+            let _ = self.cmd.send(Cmd::Msg(ClientMsg::Wanted { object, level }));
+        }
+    }
+
     pub fn send_state(&self, state: PlayerState) {
         let _ = self.cmd.send(Cmd::State(state));
     }
@@ -1053,6 +1062,13 @@ async fn run(
                     let _ = events.send(Event::World(world));
                 }
                 Some(ServerMsg::Impact { from, impact }) => { let _ = events.send(Event::Impact { from, impact }); }
+                Some(ServerMsg::Wanted { object, from, level }) => {
+                    let mut v = lock(&view);
+                    if v.mod_bits & crate::world::SHARED_WANTED != 0 && (1..=6).contains(&level)
+                        && v.id != Some(from) && v.players.contains_key(&from) && v.objects.contains_key(&object) {
+                        v.shared_wanted = Some((object, from, level, Instant::now()));
+                    }
+                }
                 Some(ServerMsg::Look { from, items, variants }) => {
                     let mut v = lock(&view);
                     if let Some(variants) = variants.and_then(|x| x.checked(&items)) {
