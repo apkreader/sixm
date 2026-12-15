@@ -116,6 +116,9 @@ struct Args {
     /// No game people or traffic.
     #[arg(long)]
     no_ambient: bool,
+    /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
+    #[arg(long)]
+    no_wanted: bool,
     /// Free roam traffic cap, from 0 to 1.
     #[arg(long, default_value = "0.6")]
     traffic: larp_net::proto::Density,
@@ -446,7 +449,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, !args.no_wanted, character_names, rules, fluxer) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -866,6 +869,7 @@ fn serve(
     (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
     own_peds: bool,
     held: bool,
+    wanted: bool,
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
@@ -889,7 +893,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),

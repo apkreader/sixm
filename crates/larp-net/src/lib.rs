@@ -1600,6 +1600,21 @@ mod tests {
     }
 
     #[test]
+    fn a_server_with_wanted_off_welcomes_without_shared_wanted() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, wanted: false, ..Default::default() };
+        let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+        let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
+        let v = wait_for(&c, |v| v.id.is_some());
+        assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
+        assert_eq!(v.mod_bits, world::COMPACT_POSE | world::COMPACT_STATE, "the other features stay");
+        // The default server takes it up.
+        let (_rt, _on, addr) = serve();
+        let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
+        assert_ne!(wait_for(&c, |v| v.id.is_some()).mod_bits & world::SHARED_WANTED, 0);
+    }
+
+    #[test]
     fn active_driver_keeps_vehicle_against_repeated_takes_until_exit() {
         let (_rt,_server,addr)=serve();
         let join=|n| Client::connect(&addr,n,Identity::generate().unwrap()).unwrap();

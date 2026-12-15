@@ -29,6 +29,7 @@ without a file asks for visibility and name, then writes the setup.
 | `minute_ms` | integer | 2000 | 0–4294967295 real milliseconds per game minute; 0 freezes time. | `3000` |
 | `weather` | string | cycle | Blank or `"cycle"` for shared changes; `"none"` for local weather. Otherwise a name or `0x` hex value up to FFFFFFFF. Names are hashed, not checked against a list. | `"rain"` |
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too. | `false` |
+| `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |

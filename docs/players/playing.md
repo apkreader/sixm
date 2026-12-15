@@ -39,9 +39,10 @@ still be hit. Offline and in Story Mode they pause as before.
 Free Roam hosts can limit new traffic and pedestrians. Cars already there
 leave naturally. Story Mode uses the game's normal amounts.
 
-In Free Roam, joining a shared vehicle can give you the highest wanted
-level among its occupants. This needs support from both clients and the
-server. Getting out leaves your stars in place. You can lose them normally.
+In Free Roam the game's police can come after you, unless the host turned
+wanted levels off (`wanted = false`); during a race they never do. Joining
+a shared vehicle can give you the highest wanted level among its
+occupants. This needs support from both clients and the server. Getting out leaves your stars in place. You can lose them normally.
 If you die while wanted, respawning clears your stars. Police ignore you
 for one second after you respawn so the old chase doesn't start again.
 

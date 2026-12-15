@@ -125,6 +125,7 @@ pub struct Config {
     minute_ms: Option<u32>,
     weather: Option<String>,
     ambient: Option<bool>,
+    wanted: Option<bool>,
     traffic: Option<larp_net::proto::Density>,
     people: Option<larp_net::proto::Density>,
     first_join: Option<bool>,
@@ -334,6 +335,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_ambient")
     {
         args.no_ambient = !a;
+    }
+    if let Some(w) = c.wanted
+        && !flag("no_wanted")
+    {
+        args.no_wanted = !w;
     }
     if let Some(u) = c.update_resources
         && !flag("no_update_resources")
@@ -595,16 +601,34 @@ mod tests {
         assert_eq!(a.max_players, 5, "the flag wins");
         assert_eq!(a.bind, "0.0.0.0:30120");
         assert!(a.weather.is_none() && !a.no_ambient && a.list.is_none());
+        assert!(!a.no_wanted, "wanted levels are on by default");
 
         let c: Config = toml::from_str("weather = \"rain\"\nambient = false\n[list]\nenabled = true\nname = \"x\"\ntags = [\"a\", \"b\"]\n").unwrap();
         let (mut a, m) = parse(&["sixm-server"]);
         apply(&mut a, &m, c);
         assert_eq!(a.weather.as_deref(), Some("rain"));
         assert!(a.no_ambient);
+        assert!(!a.no_wanted, "no `wanted` line: on");
         assert_eq!(a.list.as_deref(), Some(larp_net::list::DEFAULT_LIST));
         assert_eq!((a.name.as_str(), a.tags.as_str()), ("x", "a,b"));
 
         assert!(toml::from_str::<Config>("bnid = \"x\"").is_err(), "a misspelt setting is an error, not ignored");
+    }
+
+    #[test]
+    fn wanted_levels_are_on_unless_the_file_or_a_flag_says_off() {
+        let no_wanted = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.no_wanted
+        };
+        let server = ["sixm-server"];
+        assert!(!no_wanted(&server, ""));
+        assert!(!no_wanted(&server, TEMPLATE));
+        assert!(!no_wanted(&server, "wanted = true"));
+        assert!(no_wanted(&server, "wanted = false"));
+        assert!(no_wanted(&["sixm-server", "--no-wanted"], "wanted = true"), "the flag wins");
+        assert!(toml::from_str::<Config>("wanted = 1").is_err());
     }
 
     #[test]

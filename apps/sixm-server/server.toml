@@ -33,6 +33,7 @@ time = "12:00"     # the time of day at the start, HH:MM
 minute_ms = 2000   # real milliseconds a game minute; 0 stops the clock
 weather = ""       # "" or "cycle": one changing weather for everyone; "none": each player's own; or a fixed one: sunny clear clouds overcast fog drizzle rain thunder hurricane
 ambient = true     # the game's people and traffic
+wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal
 people = 1.0       # free roam: 0 stops new pedestrians, 1 is normal
 

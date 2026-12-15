@@ -91,6 +91,10 @@ pub struct ServerOptions {
     /// For tests: behave as if behind a home router.
     pub behind_router: bool,
     pub held: bool,
+    /// Wanted levels in free roam (`wanted` in server.toml, on by default).
+    /// Off: the welcome leaves out [`crate::world::SHARED_WANTED`], and the
+    /// games keep the police away as on a server from before it.
+    pub wanted: bool,
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
@@ -177,7 +181,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, fluxer: None }
     }
 }
 
@@ -463,6 +467,8 @@ impl ObjectRelay {
 
 struct Hub {
     held: bool,
+    /// [`ServerOptions::wanted`].
+    wanted: bool,
     things: things::Ledger,
     rules: HostRules,
     bans: bans::Bans,
@@ -1459,6 +1465,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
         held: options.held,
+        wanted: options.wanted,
         things: Default::default(),
         voice_policy: None,
         scripts: None,
@@ -2431,9 +2438,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
+        let bits = welcome_bits(mod_v1, h.wanted);
         let mut welcome = ServerMsg::Welcome {
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
-            objects: Vec::new(), resources, street_session, things, mod_v1: crate::world::accepted(mod_v1), vehicle_looks: Some(true),
+            objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         // A Fluxer name is the account's, not a character name to claim.
@@ -2512,7 +2520,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
-            mod_bits: crate::world::accepted(mod_v1).unwrap_or(0),
+            mod_bits: bits.unwrap_or(0),
             build,
             mod_view: 1,
             on_foot: false,
@@ -3104,6 +3112,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
+/// The optional features this server takes up with a game that offered
+/// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
+/// then keeps the police away, as on a server from before them.
+fn welcome_bits(offered: Option<u32>, wanted: bool) -> Option<u32> {
+    let bits = crate::world::accepted(offered)?;
+    let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    (bits != 0).then_some(bits)
+}
+
 fn join_zone(key: &str, held: Option<(&str, u32)>) -> u32 {
     match held {
         Some((owner, zone)) if owner == key => zone,
@@ -3141,6 +3158,19 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
     for oid in removed { log(format!("object {oid} removed (no one left)")); }
     true
+}
+
+#[test]
+fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
+    use crate::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, offer};
+    let all = offer();
+    assert_eq!(welcome_bits(all, true), all);
+    assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
+    assert_eq!(welcome_bits(all, false), Some(COMPACT_POSE | COMPACT_STATE));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
+    assert_eq!(welcome_bits(None, true), None);
+    assert!(ServerOptions::default().wanted, "on by default");
 }
 
 #[test]

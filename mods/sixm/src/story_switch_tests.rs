@@ -210,13 +210,22 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     switch(&m, false);
     run(&m, "the story's scripts ended", || hashes() == [STORY000]);
     assert!(!script(MISSION), "a mission started in free roam");
-    // A connected Free Roam tick must leave the title's wanted cap alone.
+    // On a server without SHARED_WANTED (an old one, or `wanted = false`)
+    // the police stay away: the cap is 0 while connected.
     TITLE.with_borrow_mut(|t| t.max_wanted = 3);
     crate::combat::apply_world(&m, &larp_net::View::default());
     TITLE.with_borrow(|t| {
         assert!(t.world_applied, "the connected world update was skipped");
-        assert_eq!(t.max_wanted, 3, "Free Roam changed the title's wanted cap");
+        assert_eq!(t.max_wanted, 0, "police on a server without wanted levels");
     });
+    // A connected Free Roam tick on a server with wanted levels gives the
+    // title's own cap back at once, and then leaves it alone.
+    let mut wanted_server = larp_net::View::default();
+    wanted_server.mod_bits = larp_net::world::SHARED_WANTED;
+    crate::combat::apply_world(&m, &wanted_server);
+    TITLE.with_borrow(|t| assert_eq!(t.max_wanted, 3, "the title's wanted cap was not put back"));
+    crate::combat::apply_world(&m, &wanted_server);
+    TITLE.with_borrow(|t| assert_eq!(t.max_wanted, 3, "Free Roam changed the title's wanted cap"));
 
     // A Free Roam respawn clears only our stars, even on an older server.
     sharing.respawned(&m, player, &view);
