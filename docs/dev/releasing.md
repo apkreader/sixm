@@ -38,4 +38,8 @@ The button reuses the pinned `sixm_host.dll` ([host.sha256](../../apps/sixm-laun
 
 **Bundled resources.** A newer server updates the default resources it ships, replacing only versions some build shipped ([bundled.rs](../../apps/sixm-server/src/bundled.rs)). Folders written after this feature carry their own record; for older ones it uses [shipped-resources.txt](../../apps/sixm-server/shipped-resources.txt). Run `python tools/shipped_resources.py` after changing a bundled resource: the server's tests fail while the list lacks a bundled file's current version.
 
-Review the three update assets together. The [update reader](../../crates/larp-net/src/update.rs) checks the signature, requires a newer build and verifies the DLL digest. It bounds text reads at 4 KiB and DLL reads at 64 MiB. The ZIP is not the self-update payload. For the standalone server, use the [hosting guide](../../apps/sixm-server/HOSTING.md).
+Review the three update assets together. The [update reader](../../crates/larp-net/src/update.rs) checks the signature, requires a newer build and verifies the DLL digest. It bounds text reads at 4 KiB and DLL reads at 64 MiB. The ZIP is not the self-update payload.
+The release must serve `sixm.dll` with byte ranges (GitHub does): a download that was cut off asks for the rest only.
+A game keeps a finished download in its data folder and checks signature and digest again before each use. When a
+release is withdrawn (an older one is the latest again), a game drops the copy it already fetched at its next start,
+if it can reach the release then. For the standalone server, use the [hosting guide](../../apps/sixm-server/HOSTING.md).

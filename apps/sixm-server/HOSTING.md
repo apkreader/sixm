@@ -298,17 +298,31 @@ another version is refused with the reason: "your sixm is older ... update
 sixm", or "this server runs an older sixm ... it needs updating". The list
 shows a server of another version as such.
 
-Within that protocol, `min_build` defaults to the build shipped with the
-server. Leave it out to follow updates, set it lower to welcome older games,
-or set `min_build = 0` to turn this check off. Higher settings are capped at
-the server's build.
+Within that protocol, everyone plays on the server's own build
+(`same_build`, on by default). A game on another build, newer or older, is
+turned away with "This server runs SixM build …, yours is …". It then gets
+the server's build by itself, tells the player what it is doing, and joins
+again. That takes about a minute. The game stays on that build while it plays
+on your server, and goes back to the latest release when it joins a server
+that takes any build. A player who turned updates off is told why they can't
+join. Startup prints the rule in force as a `builds:` line.
 
-By default `old_builds = "warn"` lets older games in with one private update
-message (F9, also in chat if running). Set `old_builds = "refuse"` to show
-the same advice and turn them away before loading anything. Set these before
-`[list]`, or use `--min-build` and `--old-builds`. Missing builds count as
-old, including tools; `sixm-server bot` reports its own release. Builds are
-self-reported, not proof of who is joining.
+So after you update the server, players follow at their next join. And if a
+new release is out before you have updated, players come down to your build
+instead of being locked out. A game never goes back further than build 193,
+the first one that can do this.
+
+To let other builds in, set `same_build = false`, or choose the oldest build
+you welcome with `min_build` (that turns `same_build` off unless you set it
+too). `min_build` defaults to the build shipped with the server; set it lower
+to welcome older games, or to 0 to turn the build check off. Higher settings
+are capped at the server's build. `old_builds = "warn"` then lets older games
+in with one private update message (F9, also in chat if running), and
+`old_builds = "refuse"` shows the same advice and turns them away before
+loading anything. Set these before `[list]`, or use `--same-build`,
+`--min-build` and `--old-builds`. Missing builds count as another build, or
+as old, including tools; `sixm-server bot` reports its own release. Builds
+are self-reported, not proof of who is joining.
 
 Building a release? Raise `larp_net::BUILD` with the mod's `update::BUILD`.
 The mod tests fail if the numbers differ.

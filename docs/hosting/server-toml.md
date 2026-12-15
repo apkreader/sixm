@@ -20,8 +20,9 @@ without a file asks for visibility and name, then writes the setup.
 | `introduce` | boolean | false | true/false: act as an introducer for other servers. Leave off for normal hosting. | `false` |
 | `bind` | string | all IPv4 interfaces, UDP 30120 | Local address or resolvable host, optional port 0–65535 (0 lets the system choose). Without a public override a busy nonzero port can move up by at most nine. | `"localhost:30120"` |
 | `max_players` | integer | 64 | Nonnegative, fits the host's unsigned pointer size and TOML integer (0 admits nobody). Use 1–1024 for the supplied list. | `32` |
-| `min_build` | integer | server BUILD | 0–4294967295, capped at this server's build. Zero disables the build check only. | `0` |
-| `old_builds` | string | `"warn"` | `"warn"` privately or `"refuse"` clients below the minimum or without a build. See [updates](updates.md). | `"refuse"` |
+| `same_build` | boolean | true, or false when `min_build` is set | true: only games on this server's build get in; a game on another build, newer or older, changes to it by itself and joins again. False lets other builds in by the two settings below. See [updates](updates.md). | `false` |
+| `min_build` | integer | server BUILD | 0–4294967295, capped at this server's build. Zero disables the build check only. Setting it turns `same_build` off unless that is set too. | `0` |
+| `old_builds` | string | `"warn"` | `"warn"` privately or `"refuse"` clients below the minimum or without a build. Says nothing while `same_build` is on. See [updates](updates.md). | `"refuse"` |
 | `welcome` | string | empty | Private stock chat greeting at join. | `"Welcome, {name}!"` |
 | `name_filter` | boolean | false | Enable additional whole-word refusals from `names.txt`. | `true` |
 | `first_join` | boolean | false | true/false: require unique saved character names across both modes. | `true` |

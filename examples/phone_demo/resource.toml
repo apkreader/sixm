@@ -1,0 +1,5 @@
+description = "Apps in the game's own phone, built from its native parts"
+version = "1.0"
+server_scripts = ["server.luau"]
+client_scripts = ["client.luau"]
+files = ["icon.b64", "pictures/sixm.b64", "pictures/sixm-dark.b64", "pictures/sixm-white.b64"]

@@ -153,6 +153,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `ui/`: Console, settings and panel views.
 - `ui/browser.rs`: Browser and name prompt rendering.
 - `update.rs`: Client update scheduling and installation.
+- `update_server.rs`: Changing to the build a server asks for, and staying on it.
 - `vehicle_lights.rs`: Vehicle indicators, lights, horn and sirens.
 - `vehicle_looks.rs`: Vehicle appearance replication.
 - `voice.rs`: Nearby voice and audio devices.

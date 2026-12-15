@@ -16,10 +16,15 @@ open_port = true
 # The UDP port it listens on.
 bind = "0.0.0.0:30120"
 max_players = 32
-# By default, expect the build shipped with this server. Uncomment to
-# choose an earlier minimum, or set it to 0 to turn off the build check.
+# Everyone plays on this server's own SixM build: a game on another build,
+# newer or older, changes to this one by itself and joins again. false, or
+# choosing a min_build below, lets other builds in.
+# same_build = true
+# The oldest build welcome instead (0: no build check at all), and what an
+# older one gets: "warn" privately, or "refuse" before joining. old_builds
+# says nothing while same_build is on.
 # min_build = 0
-old_builds = "warn"  # "warn" privately, or "refuse" before joining
+old_builds = "warn"
 # Opt in to unique, saved character names across Free Roam and Story.
 # Back up the .character-names.json registry beside the server key.
 first_join = false

@@ -2434,6 +2434,11 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             .filter_map(|(id, h)| h.back().map(|(s, _)| (*id, v3(s.pos))))
             .collect(),
     );
+    // But whoever is hitting us, and our killer, first: so we see them.
+    let order = crate::killer_cam::first(
+        order,
+        &[crate::combat::attacker(), crate::killer_cam::wanted()],
+    );
     for (id, history) in order.iter().filter_map(|id| view.history.get_key_value(id)) {
         if !view.players.contains_key(id) {
             continue;

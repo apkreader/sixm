@@ -33,6 +33,7 @@ Before you start, some scripts won't work whatever you do:
 | `stream/` (its own cars, clothes, maps) | not loaded |
 | `@other/file.lua` in the manifest | not loaded; copy the file in |
 | A `ui_page` on the web | only pages in the resource itself |
+| More than 1,024 threads or timeouts waiting at once in one resource | refused: "too many timers at once"; the thread that hit it ends |
 
 ## 2. What works as it is
 

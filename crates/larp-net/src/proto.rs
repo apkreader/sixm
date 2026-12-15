@@ -781,6 +781,10 @@ pub enum ServerMsg {
         // Never accept the earlier Hat/Bottle "things" flag as this schema.
         #[serde(rename="held_v2", default, skip_serializing_if="Option::is_none")]
         things: Option<bool>,
+        /// The server's build, when it lets in only games on that build
+        /// ([`crate::same_build`]). A game stays on it while it plays here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        same_build: Option<u32>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -2261,7 +2265,7 @@ mod vehicle_paint_tests {
             objects: vec![o.clone()],
             resources: Vec::new(),
             street_session: None,
-            vehicle_looks: Some(true), mod_v1: Some(1), things: None,
+            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None,
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -2271,6 +2275,42 @@ mod vehicle_paint_tests {
         let legacy_msg: LegacyServerMsg =
             serde_json::from_value(serde_json::to_value(&new_welcome).unwrap()).unwrap();
         assert!(matches!(legacy_msg, LegacyServerMsg::Welcome { id: 1, objects } if objects.len() == 1));
+    }
+
+    /// A server's own-build rule is one more optional field of the welcome:
+    /// an older game reads the welcome without it, a newer game reads an older
+    /// server's welcome as "any build", and a server that has no such rule
+    /// sends the welcome byte for byte as before.
+    #[test]
+    fn the_servers_own_build_in_the_welcome_is_optional_both_ways() {
+        let welcome = |same_build| ServerMsg::Welcome {
+            id: 1,
+            players: Vec::new(),
+            world: World::default(),
+            objects: Vec::new(),
+            resources: Vec::new(),
+            street_session: None,
+            vehicle_looks: None,
+            mod_v1: None,
+            things: None,
+            same_build,
+        };
+        let plain = serde_json::to_string(&welcome(None)).unwrap();
+        assert!(!plain.contains("same_build"), "{plain}");
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&plain).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        // A server from before the rule.
+        let old = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[]}"#;
+        assert!(matches!(serde_json::from_str::<ServerMsg>(old).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        let strict = serde_json::to_string(&welcome(Some(193))).unwrap();
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&strict).unwrap(), ServerMsg::Welcome { same_build: Some(193), .. }));
+        // A game from before the rule: it knows none of the newer fields.
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Welcome { id: u32 },
+        }
+        let Before::Welcome { id } = serde_json::from_str(&strict).unwrap();
+        assert_eq!(id, 1);
     }
 
     #[test]

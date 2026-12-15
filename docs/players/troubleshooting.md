@@ -41,6 +41,7 @@ if the join doesn't get through. If a browser join ends, select Join again
 after checking the cause. If an
 established connection drops, SixM may be trying again already. Check
 `players` in the console before rejoining. Use `disconnect` to stop retries.
+The server you are in shows Disconnect in the browser instead of Join: it does the same.
 
 ### Host access and resources
 
@@ -71,6 +72,7 @@ established connection drops, SixM may be trying again already. Check
 | `this server runs an older sixm (protocol …, yours …): it needs updating` | The host needs to update. |
 | `Runs protocol … (yours is …)` or `… speaks protocol …, this game …` | The lower protocol needs updating. Refresh the list after that. |
 | `Your SixM (build …) is older than build …`, sometimes without your build | This can be a warning **or** a refusal. Leave to allow an automatic update or type `update now` in F9, then restart. Verify the loaded build with `update`. |
+| `This server runs SixM build …, yours is …` | The server lets in only its own build. SixM gets that build by itself, shows the download, reloads and joins again: wait about a minute. If it says updates are turned off, turn them on in SixM's settings. If it says to restart the game, restart and join again. See [updates](../UPDATES.md#when-a-server-runs-another-build). |
 | `Protocol matches` | This checks only the network version, not build policy, invitations or available places. |
 | `That server runs another version of sixm` | Compare the two protocol numbers in the listing or console; the lower one needs updating. |
 | `Select Join first to review the mode switch.`, `no switch to confirm (menu enter first)` | Select the server again and review the reload prompt before confirming. |
@@ -147,7 +149,19 @@ Enter, then Esc. Check `bind` or [reset controls](playing.md).
 - `no newer build advertised`: compare the running build with the host's
   requirement. For `next manual check in …` or `not checked: …; retry in …`,
   wait for the indicated time. Don't install a download that failed verification.
-- `build … ready`: disconnect or explicitly request `update now`.
+- `sixm.dll: … after … of … bytes; the next try goes on from there`: the
+  download was cut off. Nothing is lost: the next check fetches only the rest.
+- `your antivirus took the new file away`: the old build still works. Allow
+  the folder that holds `sixm.dll` in your antivirus, then `update now`.
+- `build … is installed; restart the game to use it`: restart the game.
+- `build … ready; not installed while the server you play on runs build …`:
+  that server lets in only its own build, so SixM stays on it. It updates
+  again when you join a server that takes any build, or with `update now`.
+- `SixM couldn't get build … for this server`: join the server again to
+  retry. `no release with build … was found` means that release was taken
+  down: ask the host to update the server.
+- `build … ready`: disconnect or explicitly request `update now`. If you
+  close the game instead, it is installed at the next start.
   `still staged; could not replace files` or `sixm.dll is not in the mods'
   folder`: check the active mods path and write access. If needed, close
   the game and reinstall the player package. `written to disk` isn't proof

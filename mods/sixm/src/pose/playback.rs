@@ -56,14 +56,19 @@ struct Flow {
     last: Option<Instant>,
 }
 type Key = (bool, u32);
+// Taken through a poisoned lock too, as the rest of the mod does: a panic in one
+// thread must not leave every body without poses until the game restarts.
 static LANES: LazyLock<Mutex<HashMap<Key, Lane>>> = LazyLock::new(Default::default);
 pub(crate) fn reset(npc: bool, id: u32) {
-    LANES.lock().unwrap().remove(&(npc, id));
+    LANES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(npc, id));
 }
 pub(super) fn allowed(npc: bool, id: u32, at: Instant) -> bool {
     LANES
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&(npc, id))
         .and_then(|l| l.cut)
         .is_none_or(|cut| at >= cut)
@@ -71,7 +76,7 @@ pub(super) fn allowed(npc: bool, id: u32, at: Instant) -> bool {
 pub(super) fn usable(id: u32, at: Instant) -> bool {
     LANES
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&(false, id))
         .is_none_or(|l| l.cut.is_none_or(|cut| at >= cut) && l.faded.is_none_or(|old| at > old))
 }
@@ -79,13 +84,46 @@ pub(super) fn usable(id: u32, at: Instant) -> bool {
 fn stale_pose_cannot_own_a_swing() {
     let at = Instant::now();
     let id = 16413;
-    LANES.lock().unwrap().entry((false, id)).or_default().faded = Some(at);
+    LANES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((false, id))
+        .or_default()
+        .faded = Some(at);
     assert!(!usable(id, at));
     assert!(usable(id, at + Duration::from_millis(1)));
     reset(false, id);
 }
+#[test]
+fn a_panic_elsewhere_does_not_take_the_poses_away() {
+    // A lock stays poisoned once a thread panicked under it. This poisons the
+    // real one on purpose, so every later use (the other tests' too) goes the
+    // recovering way.
+    let _ = std::thread::spawn(|| {
+        let _under = LANES.lock().unwrap();
+        panic!("under the lanes, on purpose");
+    })
+    .join();
+    assert!(LANES.is_poisoned());
+    let at = Instant::now();
+    reset(false, 77);
+    LANES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((false, 77))
+        .or_default()
+        .faded = Some(at);
+    assert!(!usable(77, at));
+    assert!(usable(77, at + Duration::from_millis(1)));
+    assert!(allowed(false, 77, at));
+    assert_eq!(
+        flow(false).lines().filter(|l| l.contains("#77:")).count(),
+        1
+    );
+    reset(false, 77);
+}
 pub(crate) fn flow(clear: bool) -> String {
-    let mut lanes = LANES.lock().unwrap();
+    let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for (&(npc, id), l) in lanes.iter_mut() {
         let f = &mut l.flow;
@@ -144,7 +182,7 @@ pub(crate) fn cursor(
         reset(npc, id);
         return None;
     }
-    let mut lanes = LANES.lock().unwrap();
+    let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
     if lanes.len() > 256 {
         lanes.retain(|_, l| {
             l.cursor
@@ -226,7 +264,7 @@ pub(super) fn pair(
     let key = (npc, id);
     let q = view.pose_windows.get(&key)?;
     let (cursor, cut) = {
-        let lanes = LANES.lock().unwrap();
+        let lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
         let l = lanes.get(&key)?;
         let (at, cursor) = l.cursor?;
         if now.saturating_duration_since(at) > Duration::from_millis(100) {
@@ -287,7 +325,7 @@ pub(super) fn pair(
         (a.clone(), a, now - Duration::from_millis(2), 0.001)
     };
     let dry = end <= 0. || left.is_none();
-    let mut lanes = LANES.lock().unwrap();
+    let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
     let l = lanes.get_mut(&key)?;
     let f = &mut l.flow;
     f.frames += 1;

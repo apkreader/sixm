@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 use larp_mod_api::{Guid, Mod, Vector3, game};
 
 mod anim;
+mod entry_hook;
+mod game_home;
+mod game_phone;
+mod game_picture;
+mod game_text;
 mod browse;
 mod combat;
 mod protection;
@@ -154,6 +159,7 @@ mod game_interaction;
 mod game_prompt;
 mod script_markers;
 mod sky_cam;
+mod killer_cam;
 mod fx_trace;
 mod switch_fx;
 mod game_notice;
@@ -227,10 +233,10 @@ pub(crate) fn is_ours(g: Guid) -> bool {
     state().spawned.iter().any(|s| s.guid == g)
 }
 
-const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
+const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | fxtrace start|stop (records the natives the game calls, for developers)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -362,6 +368,7 @@ fn main(m: Mod) {
         if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
         timed(&ticker, "tp", || tp::tick(&ticker));
         sky_cam::tick(&ticker);
+        killer_cam::tick(&ticker);
         fx_trace::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
@@ -384,6 +391,10 @@ fn main(m: Mod) {
         low_fps::part(frame, "things", || things::tick(&ticker));
         timed(&ticker, "held", || held::tick(&ticker));
         timed(&ticker, "anim", || anim::tick_own(&ticker));
+        timed(&ticker, "phone", || game_phone::tick(&ticker));
+        timed(&ticker, "home", || game_home::tick(&ticker));
+        timed(&ticker, "text", game_text::tick);
+        timed(&ticker, "picture", game_picture::tick);
         timed(&ticker, "console", || console::tick(&ticker));
         low_fps::part(frame, "voice", || net::with_client_or_none(|c| voice::tick(&ticker, c)));
         // Once a frame of the game's, from what the network's tick picked.
@@ -404,6 +415,10 @@ fn main(m: Mod) {
     m.on_unload(crash_place::stop);
     m.on_unload(pose::unhook);
     m.on_unload(anim::unhook);
+    m.on_unload(game_home::unhook);
+    m.on_unload(game_picture::unhook);
+    m.on_unload(game_phone::unhook);
+    m.on_unload(game_text::stop);
     let replier = m.clone();
     m.on_command("sixm", move |line| {
         let answer = command(&replier, line).unwrap_or_else(|e| format!("error: {e}"));
@@ -420,6 +435,7 @@ fn main(m: Mod) {
         held::stop(&unloader);
         tp::stop(&unloader);
         sky_cam::stop(&unloader);
+        killer_cam::stop(&unloader);
         fx_trace::stop(&unloader);
         // The mod going must not leave our own character hidden.
         protection::drain(&unloader);
@@ -623,6 +639,8 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "help" => Ok(HELP.into()),
         "held" => held::command(m, &w.collect::<Vec<_>>()),
         "anim" => anim::command(m, &w.collect::<Vec<_>>()),
+        "gamephone" => game_phone::command(m, &w.collect::<Vec<_>>()),
+        "gametext" => game_text::command(&w.collect::<Vec<_>>()),
         "things" => things::command(m, &w.collect::<Vec<_>>()),
         "peoplestate" => {
             let line = format!("peoplestate stalled={:?} ped_drained={:?} {} {}",
@@ -671,6 +689,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             }
         }
         "skycam" => sky_cam::command(m, &w.collect::<Vec<_>>()),
+        "killcam" => killer_cam::command(m, &w.collect::<Vec<_>>()),
         "fxtrace" => fx_trace::command(m, &w.collect::<Vec<_>>()),
         "fight" => combat::option(w.next(), w.next()),
         "puppets" => match w.next() {

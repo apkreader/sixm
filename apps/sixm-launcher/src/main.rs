@@ -456,6 +456,13 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("Cannot read existing SixM DLL: {e}")),
     };
+    // The game changed SixM to the build of the server the player plays on
+    // (a server can let in only its own): the latest release would only be
+    // changed back at the next join. Install takes the note away first.
+    if let Some(build) = old.as_ref().and_then(|_| larp_net::same_build::pinned(mods)) {
+        say!("The server you play on runs SixM build {build}: SixM is left as it is, not replaced by the latest release. Run the launcher with --install-only to put the latest release in.");
+        return Ok(());
+    }
     let old_hash = old.as_deref().map(sha256_hex);
     let known = json::<Manifest>(&state)
         .ok()
@@ -764,6 +771,15 @@ fn describe(selected: &Plan) {
     }
 }
 
+/// An install (`--install-only`) is asked for by name, to put the release in
+/// or to mend a broken file, so it goes ahead: the note that keeps the build of the server
+/// played on is taken away. Play leaves that build in place.
+fn forget_server_build(what: Act, mods: &Path) {
+    if what == Act::Install {
+        larp_net::same_build::unpin(mods);
+    }
+}
+
 /// Installs or updates SixM for this runner, then starts it (or opens the
 /// mods folder).
 fn act(selected: &Plan, what: Act) -> Result<(), String> {
@@ -777,6 +793,7 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
         );
     }
     portable_host::verify()?;
+    forget_server_build(what, &selected.mods);
     update(&selected.mods, game_running)?;
     portable_host::install_in(&selected.host_dir, game_running)?;
     prepare_port_profile(selected)?;
@@ -1010,6 +1027,25 @@ mod tests {
             fs::read(regular_cache.join("pipelines/created-pipelines.bin")).unwrap(),
             b"keep"
         );
+    }
+    #[test]
+    fn the_build_of_the_server_played_on_is_left_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let mods = root.path().join("mods");
+        fs::create_dir(&mods).unwrap();
+        let dll = mods.join("sixm.dll");
+        fs::write(&dll, b"The server's build").unwrap();
+        larp_net::same_build::pin(&mods, 200).unwrap();
+        // Nothing is asked of the release page, and nothing is installed.
+        update(&mods, || panic!("no install while the note is there")).unwrap();
+        assert_eq!(fs::read(&dll).unwrap(), b"The server's build");
+        assert!(!mods.join(".sixm-launcher-state.json").exists());
+        // Play keeps the note. Install takes it away, so the release is
+        // checked and put in as ever, over a broken file too.
+        forget_server_build(Act::Play, &mods);
+        assert_eq!(larp_net::same_build::pinned(&mods), Some(200));
+        forget_server_build(Act::Install, &mods);
+        assert_eq!(larp_net::same_build::pinned(&mods), None);
     }
     #[test]
     #[ignore = "downloads the current signed SixM release, without changing the real game"]

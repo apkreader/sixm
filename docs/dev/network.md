@@ -2,13 +2,13 @@
 
 [Architecture](architecture.md) · [Run with bots](building.md)
 
-At `fd1c37c`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol 11**, ALPN `sixm/9` and default UDP port **30120**. ALPN identifies the transport negotiation, not the application version. [The client](../../mods/sixm/src/update.rs) and [network crate](../../crates/larp-net/src/lib.rs) both declare **BUILD 185**. A build is a release number, not a protocol revision.
+At `bf691ce`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol 11**, ALPN `sixm/9` and default UDP port **30120**. ALPN identifies the transport negotiation, not the application version. [The client](../../mods/sixm/src/update.rs) and [network crate](../../crates/larp-net/src/lib.rs) both declare **BUILD 192**. A build is a release number, not a protocol revision.
 
 ## Admission
 
 1. The client connects over QUIC. [TLS](../../crates/larp-net/src/tls.rs) checks the server certificate fingerprint when a pin is supplied. Player identity is separate.
 2. [The client](../../crates/larp-net/src/client.rs) opens a bidirectional stream. `Hello` includes name, public key, protocol and optional build and capabilities. [The server](../../crates/larp-net/src/server.rs) refuses a different protocol in either direction. It also checks names, capacity and build policy.
-3. A build below `min_build` or an unreported build can prompt a warning or refusal (`old_builds`). The [server CLI](../../apps/sixm-server/src/main.rs) defaults to the network crate build and `warn`. A zero minimum disables this build check, not protocol matching.
+3. With `same_build` (the server app's default), any build other than the server's is refused with a line that names the server's build ([same_build.rs](../../crates/larp-net/src/same_build.rs)); the game reads the build out of it, fetches that signed release and joins again ([update_server.rs](../../mods/sixm/src/update_server.rs)). `Welcome` then carries the optional `same_build`, which keeps the game on that build. Older games ignore the field and show the refusal as text. Otherwise, a build below `min_build` or an unreported build can prompt a warning or refusal (`old_builds`). The [server CLI](../../apps/sixm-server/src/main.rs) defaults to the network crate build and `warn`. A zero minimum disables this build check, not protocol matching.
 4. `Challenge` carries a fresh nonce. `Proof` signs it; the server verifies against the claimed public key. Use the key for continuity, not the display name. The server can recognise a returning key within its lifetime.
 5. `Welcome` establishes the ID, visible players, world, initial objects, resource references and negotiated feature data. `fill_welcome` queues excess objects as subsequent reliable updates. Do not assume the first snapshot is the complete object set.
 

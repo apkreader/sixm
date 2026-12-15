@@ -148,20 +148,47 @@ runs init on startup, which updates the default resources the same way.
 If the client's protocol is lower, update the client. If higher, update
 the server. Neither setting below fixes a protocol mismatch.
 
-For matching protocols, leave `min_build` out to follow each new server's
-build automatically. A number above the server build is capped at that build.
-A lower number stays pinned across updates. Startup prints the effective
-`builds: min_build=… old_builds=…` line.
+For matching protocols, a server lets in only games on its own build
+(`same_build`, on unless you set `min_build`). Startup prints the rule in
+force: `builds: same_build=true: only SixM build … gets in`, or
+`builds: same_build=false min_build=… old_builds=…`.
+
+**With `same_build` on** (the default):
+
+- A game on another build, newer or older, or one that names no build, is
+  refused before admission with "This server runs SixM build …, yours is …".
+- The game then downloads the server's build from its signed release, shows
+  the player what it is doing, installs it and joins again. Expect about a
+  minute, most of it waiting until the game has settled.
+- The game stays on that build while it plays on your server. It follows the
+  latest release again after joining a server that takes any build, after
+  three days away, or when the player types `update now`.
+- A game never goes back further than build 193. A server on an older build
+  has no `same_build` setting to begin with.
+- A player with updates turned off (`no-update.txt`) is not changed. They
+  are told that updates are off and how to turn them on.
+- Games from before build 193 can't change to a chosen build. They see the
+  refusal, update to the latest release as before, and get in once your
+  server runs that release.
+
+So update the server when a release comes out; players follow at their next
+join. Until you do, players who already have the new release come down to
+your build when they join.
+
+**With `same_build = false`, or with `min_build` set**, older builds can be
+let in. Leave `min_build` out to follow each new server's build. A number
+above the server build is capped at that build. A lower number stays pinned
+across updates.
 
 - `old_builds = "warn"` (default): an older or unreported build can still
   join if other checks pass. The player receives a private update notice.
 - `old_builds = "refuse"`: reject those clients before admission. A build equal
   to or higher than the effective minimum passes this check.
 - `min_build = 0`: no build warning or refusal, even in refuse mode.
+- Newer builds than the server's are let in.
 
-For a gradual rollout, start with warnings. Once players have updated,
-change to refusal and restart. To give a fixed grace period for the previous
-build, for example, set these above `[list]` and remove the pin afterwards:
+To give a fixed grace period for the previous build, for example, set these
+above `[list]` and remove them afterwards:
 
 ```toml
 min_build = 184

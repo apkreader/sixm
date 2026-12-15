@@ -98,6 +98,10 @@ struct Args {
     bind: String,
     #[arg(long, default_value_t = 64)]
     max_players: usize,
+    /// Let in only games on this server's own SixM build; a game on another
+    /// build changes to it by itself. On unless --min-build is given.
+    #[arg(long)]
+    same_build: Option<bool>,
     /// Oldest SixM build welcome without a warning (0 disables the build check).
     #[arg(long, default_value_t = larp_net::BUILD)]
     min_build: u32,
@@ -444,7 +448,11 @@ fn main() {
             }
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
-            let builds = BuildPolicy { min_build: args.min_build, refuse: args.old_builds == config::OldBuilds::Refuse };
+            let builds = BuildPolicy {
+                min_build: args.min_build,
+                refuse: args.old_builds == config::OldBuilds::Refuse,
+                same: config::same_build(&args, &given),
+            };
             let fluxer = match fluxer_options(&args) {
                 Ok(f) => f,
                 Err(e) => return stop(e),
@@ -539,6 +547,17 @@ fn event_plan(
 
 /// Whether an event goes now: the first one at once, then, when it repeats,
 /// once `every` seconds have passed since the last.
+/// Where a group move's code `slot x y z` puts this player: the slot's place
+/// around the centre, laid out as a game lays it out.
+fn group_landing(code: &str) -> Option<(u8, [f32; 3])> {
+    let mut words = code.split(' ');
+    let slot: u8 = words.next()?.parse().ok()?;
+    let n: Vec<f32> = words.map(|w| w.parse().ok()).collect::<Option<_>>()?;
+    let [x, y, z] = n[..] else { return None };
+    let [dx, dy] = larp_net::group_slots::group_offset(slot)?;
+    Some((slot, [x + dx, y + dy, z]))
+}
+
 fn event_due(since_last: Option<Duration>, every: f32) -> bool {
     match since_last {
         None => true,
@@ -909,7 +928,11 @@ fn serve(
         server.set_own_peds(own_peds);
         restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
-        println!("{} builds: min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
+        if builds.same {
+            println!("{} builds: same_build=true: only SixM build {} gets in, a game on another build changes to it by itself", stamp(), larp_net::BUILD);
+        } else {
+            println!("{} builds: same_build=false min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
+        }
         println!("{} world: {}", stamp(), show(&server.world()));
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
@@ -1669,6 +1692,17 @@ fn bot(
                         println!("{} moved by an admin to #{}", stamp(), to.unwrap_or(0));
                     }
                 }
+                // An admin's group move: go to the slot's place, as a game does.
+                Event::Script { name, args }
+                    if name == "moderation:move"
+                        && args.first().and_then(|a| a.as_str()) == Some("summon_group") =>
+                {
+                    let code = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
+                    if let Some((slot, at)) = group_landing(code) {
+                        centre = at;
+                        println!("{} moved by an admin's group to slot {slot}", stamp());
+                    }
+                }
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();
@@ -1991,6 +2025,27 @@ mod event_tests {
         assert!(event_plan(None, None, None).unwrap().is_none());
         assert!(event_plan(None, Some("[]".into()), None).is_err());
         assert!(event_plan(None, None, Some(1.0)).is_err());
+    }
+
+    /// The bot lands where a game would: on the uneven old rings, then 5 m
+    /// rings out to 70 m, never past where the server still counts it arrived.
+    #[test]
+    fn a_group_slot_lands_where_a_game_puts_it() {
+        let far = |slot: u8| {
+            let (s, [x, y, z]) = group_landing(&format!("{slot} 100 -200 3")).unwrap();
+            assert_eq!((s, z), (slot, 3.0));
+            (x - 100.0).hypot(y + 200.0)
+        };
+        for (slot, radius) in [(0, 16.0), (6, 29.0), (30, 42.0), (63, 55.0), (249, 70.0)] {
+            assert!(
+                (far(slot) - radius).abs() < 1e-2,
+                "slot {slot}: {}",
+                far(slot)
+            );
+        }
+        for code in ["250 0 0 0", "1 2 3", "x 0 0 0", "1 0 0 0 0", ""] {
+            assert!(group_landing(code).is_none(), "{code:?}");
+        }
     }
 
     #[test]

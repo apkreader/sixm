@@ -664,6 +664,18 @@ fn mic(send: SyncSender<Capture>, gate: Arc<AtomicU32>, status: Arc<AtomicU8>) -
     Some(stream)
 }
 
+/// The mixer for one audio call: at once or not at all, since the audio thread
+/// never waits. A poisoned lock (a panic elsewhere while it was held) is taken
+/// all the same: it stays poisoned for the rest of the session, and must not
+/// silence every call after it.
+fn mixer_now(shared: &Mutex<Mixer>) -> Option<std::sync::MutexGuard<'_, Mixer>> {
+    match shared.try_lock() {
+        Ok(mix) => Some(mix),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
     let device = cpal::default_host().default_output_device()?;
     let supported = device.default_output_config().ok()?;
@@ -676,7 +688,7 @@ fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::St
         let mut phase = rate;
         let mut current = 0.0;
         device.build_output_stream(config, move |buf: &mut [T], _| {
-            let mut mix = shared.try_lock().ok();
+            let mut mix = mixer_now(&shared);
             let mut audible = false;
             let gain = OUTPUT_GAIN.load(Ordering::Relaxed);
             let now = Instant::now();
@@ -775,9 +787,10 @@ impl Audio {
                 }
                 for (id, seq, frame, at) in inbound.try_iter().take(8) {
                     if now.saturating_duration_since(at) <= STALE
-                        && let Some(pcm) = decoders.frame(id,seq,&frame,now)
-                        && let Ok(mut mix) = mixer.lock() {
-                        mix.push_pcm(id,seq,at,pcm,now);
+                        && let Some(pcm) = decoders.frame(id,seq,&frame,now) {
+                        // A panic elsewhere leaves this lock poisoned for good: after
+                        // it, every player would be silent until a restart.
+                        mixer.lock().unwrap_or_else(|e| e.into_inner()).push_pcm(id,seq,at,pcm,now);
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1018,6 +1031,28 @@ mod tests {
             assert_eq!(mode & AUTO != 0, b(1) && b(3) && b(4));
             assert_eq!(mode & PUSH != 0, b(0) && !b(2) && b(3) && b(4));
         }
+    }
+
+    #[test]
+    fn a_poisoned_mixer_is_still_heard() {
+        let shared = Arc::new(Mutex::new(Mixer::default()));
+        // Busy: the audio thread never waits for the game thread.
+        let busy = shared.lock().unwrap();
+        assert!(mixer_now(&shared).is_none());
+        drop(busy);
+        assert!(mixer_now(&shared).is_some());
+        // A panic under the lock poisons it for good.
+        let theirs = shared.clone();
+        let _ = thread::spawn(move || {
+            let _under = theirs.lock().unwrap();
+            panic!("under the mixer, on purpose");
+        })
+        .join();
+        assert!(shared.is_poisoned());
+        assert!(
+            mixer_now(&shared).is_some(),
+            "silenced for the rest of the session"
+        );
     }
 
     #[test]

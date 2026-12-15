@@ -325,3 +325,42 @@ fn every_script_we_ship_loads() {
         }
     }
 }
+
+#[test]
+fn too_many_timers_at_once_are_refused_until_some_are_gone() {
+    let (vm, _) = vm();
+    // As many as a busy page may want.
+    vm.load(
+        "t",
+        "for i = 1, 1024 do set_timeout(60000, function() end) end",
+    )
+    .unwrap();
+    // One more is refused, and says why.
+    let e = vm
+        .eval("return set_timeout(60000, function() end)")
+        .unwrap_err();
+    assert!(e.contains("too many timers at once (1024)"), "{e}");
+    // One cleared opens room for one more.
+    vm.eval("clear_timer(1)").unwrap();
+    assert_eq!(
+        vm.eval("return set_timeout(0, function() end)").unwrap(),
+        json!(1025)
+    );
+    // Clearing one that is not there opens nothing.
+    vm.eval("clear_timer(1)").unwrap();
+    assert!(vm.eval("return set_interval(10, function() end)").is_err());
+    // One that ran frees its place too.
+    assert!(vm.tick().is_empty());
+    assert_eq!(
+        vm.eval("return set_interval(10, function() end)").unwrap(),
+        json!(1026)
+    );
+    // An interval keeps its place until it is cleared.
+    assert!(vm.tick().is_empty());
+    assert!(vm.eval("return set_timeout(0, function() end)").is_err());
+    vm.eval("clear_timer(1026)").unwrap();
+    assert_eq!(
+        vm.eval("return set_timeout(0, function() end)").unwrap(),
+        json!(1027)
+    );
+}

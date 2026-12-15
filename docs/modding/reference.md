@@ -40,9 +40,9 @@ Use at most 512 distinct browser assets including the entry. Paths up to 240 byt
 | `emit` | `name, ...` | Void. Client calls this VM's listeners immediately; server queues JSON arguments for all resources, including itself. | `emit("ready", 1)` |
 | `net.on` | `name, fn` | Void. Server callback `fn(sender, ...)`, client `fn(...)`. Only registered events dispatch. | `net.on("demo:count", print)` |
 | `register_command` | `name, fn, options?` | Void. One word, leading slashes removed, lowercased. Replaces same VM registration. Options `help` (empty), `restricted` (false; enforced server-side only), `usage` (how it is typed, up to 120 characters) and `details` (a list of up to 12 lines, one for each value), both for the chat's `/help <command>`, and `complete`: the words Tab offers for each value, a list of lists (`{{"rain", "sunny"}, {"now"}}`), or one list for the first value; single words only, up to 8 values of 128 words. | `register_command("count", fn, {help="Show count", usage="/count [n]", details={"n: how many"}, complete={{"all"}}})` |
-| `set_timeout` | `ms, fn` | Timer ID. Calls `fn()` once on a due timer pass. Negative delays become zero. | `set_timeout(500, fn)` |
-| `set_interval` | `ms, fn` | Timer ID. Repeats `fn()` at most once per pass; repeat minimum 1 ms. | `set_interval(1000, fn)` |
-| `clear_timer` | `timerId` | Void. A call already collected for this pass may still run. | `clear_timer(timerId)` |
+| `set_timeout` | `ms, fn` | Timer ID. Calls `fn()` once on a due timer pass. Negative delays become zero. At most 1,024 timers at once per resource; one more is refused with an error until some have run or are cleared. | `set_timeout(500, fn)` |
+| `set_interval` | `ms, fn` | Timer ID. Repeats `fn()` at most once per pass; repeat minimum 1 ms. Counts towards the same 1,024 as `set_timeout`. | `set_interval(1000, fn)` |
+| `clear_timer` | `timerId` | Void. A call already collected for this pass may still run. Clears its place among the 1,024. | `clear_timer(timerId)` |
 | `json.encode` | `value` | JSON string; unsupported values can raise errors. | `json.encode({count=2})` |
 | `json.decode` | `text` | Luau value; null becomes nil. Invalid JSON raises an error in native resources. | `json.decode("[1,2]")` |
 
@@ -55,6 +55,21 @@ from a live player command, and for admin moves: `tp` (the destination's id in
 reason, `"<id> force"` to move an admin too) and `tp_group` (`"force"` in
 reason for the same). Reserve `moderation:move` for server replies.
 
+A move is only a request: the moved player's own game makes it, or refuses.
+The server tells the admin how each ended, from where it sees the player:
+`Moved #20 to #30.` once they are near the spot (40 m; 80 m from a group's
+centre), `#20 is already at #30.` if they were that near when asked (being
+seen there proves nothing), `#20 didn't arrive.` after 20 seconds,
+`#20 left before arriving.`,
+or `#20 couldn't move: <reason>.` when their game says no with
+`moderation:refused`. A group is told once, as `Moved 18 of 20; 2 didn't
+arrive.` An older game says nothing when it refuses, so the server falls back
+to the position check and the 20 seconds. Reserve `moderation:refused` for the
+game's own refusals: a game sends it with one string (its reason, shown to the
+admin as one short line), and only the player asked can settle their own move:
+the newest one, when they wait on a group's and a single one. Each game's
+first two refusals in a second count; the rest are dropped.
+
 A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` and `car`: `{object, driver}` for the shared car their game says they are in (`driver` true while they drive it), or false for none. `car` is nil on older servers and in `player_joined`/`player_left`. Keep the key private. IDs and zone numbers are unsigned 32-bit integers. Use the server's own checks for permissions and zone policy, not client UI.
 
 | Function | Arguments | Result and limits | Example |
@@ -63,8 +78,9 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `player` | `id` | Player record or nil. | `player(id)` |
 | `net.emit` | `target, name, ...` | Void. One player, or all for negative targets (use -1). No delivery receipt. | `net.emit(id, "demo:count", 2)` |
 | `notice` | `id, text` | Void. Server notice to one player. | `notice(id, "Saved")` |
-| `moderate` | `src, action, id, reason, ticket?` | Only in moderation. Session-checked kick, list, confirm, ban, bans, unban or whitelist (id 0, arguments in reason). Returns reply text. | `moderate(src, "kick", id, "Session ended")` |
-| `step_move_group` | `enabled` | Only in moderation. Advances a queued group move if it is time and the admin and destination are still eligible. Returns whether there are more requests to process. | `step_move_group(moves == "admin")` |
+| `moderate` | `src, action, id, reason, ticket?` | Only in moderation. Session-checked kick, list, confirm, ban, bans, unban or whitelist (id 0, arguments in reason). From the server window (src 0), ban with id 0 and ticket `fluxer:<id>` bans that Fluxer account. Returns reply text. | `moderate(src, "kick", id, "Session ended")` |
+| `step_move_group` | `enabled` | Only in moderation. Advances a queued group move if it is time and the admin and destination are still eligible. Also settles every move asked of a game (arrived, refused, gone or late) and tells the admin. Returns whether anything is still to process. | `step_move_group(moves == "admin")` |
+| `move_refused` | `src, reason` | Only in moderation. A game's refusal of the move it was asked for (`reason` is its own text, shown plainly and shortened). Settles that player's pending move and tells the admin; does nothing when none is pending for `src`. | `move_refused(src, reason)` |
 | `kick` | `id, reason?` | Boolean success. Default reason `kicked`. | `kick(id, "Session ended")` |
 | `is_admin` | `id` | Boolean: console or current player's key in the admin set. | `is_admin(id)` |
 | `chat.admin_tag` | none | Only in chat. `[admin_tag]` from server.toml: `{enabled, text, color={r,g,b}, brackets, bold, colours, length}`, with `colours` the names a tag's colour may be given by and `length` the longest word. | `chat.admin_tag().text` |
@@ -129,6 +145,25 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `health.revive` | `x?, y?, z?` | Client. Brings this player back from a death with full health, where they lie or at `x, y, z` (all three or none, each within 100000 of the origin; a part of a point raises). Seen as a normal respawn: the server gets `respawned` once and no automatic respawn follows. Boolean: false if the player is alive, in story mode or in a race, or the game did not bring them back. | `health.revive()` |
 | `health.hold` | `on` | Client. `true` keeps this player down after a death instead of the automatic respawn after 5 s, until the resource calls `health.hold(false)`. A revive does not end a hold, so a hold not let go keeps the next death down too. Each death is kept down for at most 10 minutes, then the normal respawn comes. The hold goes when the resource stops or fails to start, when the player disconnects, and when the player's ped changes (another character or a model change); one resource letting go leaves another's hold. Boolean: false if there is no player yet. | `health.hold(true)` |
 | `ui.notify` | `text, ms?` | Void. First 300 characters, 500–15000 ms, default 4000. | `ui.notify("Ready", 2000)` |
+| `phone.available` | none | Boolean: this build's own phone (arrow up) can be changed; check it first. See [Apps in the game's phone](game-phone.md). | `phone.available()` |
+| `phone.app_add` | `name, words, icon?, screen?` | A tile of this resource's in the game's phone: its id (8 hex digits). `icon`: a stock app whose icon it shows. `screen`: the stock app whose screen it opens, filled by the resource; without one a launch comes as a `taken` event. Up to 12 apps; shown from the next time the phone opens. | `phone.app_add("taxi", "Taxi", nil, "a4feb6f7")` |
+| `phone.app_remove` | `name` | Boolean: there was such an app; it goes from the next time the phone opens. | `phone.app_remove("taxi")` |
+| `phone.picture` | `name, base64png` | A picture's key (16 hex digits): a PNG up to 512 × 512 and 1 MB, sent as base64 text in the bundle, in this game's picture store. Up to 16, kept until the game ends. | `phone.picture("logo", files.read("logo.b64"))` |
+| `phone.app_icon` | `name, key` | Void. The app's tile shows that picture as its icon. | `phone.app_icon("taxi", key)` |
+| `phone.screen_texts` | `name, {label = words}` | Void. The words the app's borrowed screen shows while it is open: up to 64 labels (8 hex digits or a name), 256 bytes each. | `phone.screen_texts("taxi", {["0C7108C0"] = "Downtown Cab"})` |
+| `phone.screen_rows` | `name, extra` | Void. Settings screen: how many of its section's extra rows show (0 to 2). | `phone.screen_rows("taxi", 2)` |
+| `phone.screen_list` | `name, rows` | Void. Settings screen: the rows (up to 11, 256 bytes each) of the list page its row 1 opens; an empty table for none. Changes show at once while the page is up. | `phone.screen_list("taxi", {"Airport", "Docks"})` |
+| `phone.screen_gallery` | `name, albums` | Void. Gallery screen: these albums and nothing else, `{ {title, cover?, photos = {key, ...}}, ... }`; up to 3 albums, up to 19 photos shown each. No cover: the first photo. | `phone.screen_gallery("photos", {{title = "Logos", photos = {key}}})` |
+| `phone.screen_picture` | `name, from, to?` | Void. A picture of the borrowed screen (its key in the game) shown as one of this resource's (`to`) while the app is open; nil undoes it. Up to 16. | `phone.screen_picture("photos", "29f3d3ad9ba1947a", key)` |
+| `phone.capture` | `id, on?` | Boolean: changed. Choices in that app (one of this resource's or a stock app) stop reaching the game and come as `select` events only; back and exit still work. | `phone.capture(id)` |
+| `phone.hide` | `id, on?` | Boolean: changed. A stock app's tile is hidden (from the next time the phone opens), or shown again. Up to 16. | `phone.hide("daaf4950")` |
+| `phone.take` | `id, on?` | Boolean: changed. A stock app's launch opens nothing in the game and comes as a `taken` event. | `phone.take("a4feb6f7")` |
+| `phone.events` | none | The phone's events since the last call (up to 64 kept), `{kind, app, index, id, list}`: `focus`, `lost`, `launch`, `taken`, `row`, `select`, `back`, `exit`. | `phone.events()` |
+| `text.set` | `label, words` | Boolean: the label is a text the game has loaded now (false: nothing to change). The game shows these words for that label (8 hex digits or its name) until cleared; one resource per label, all given back when it stops. | `text.set("26806143", "Open rides")` |
+| `text.clear` | `label` | Boolean: the label was this resource's and is the game's again. | `text.clear("26806143")` |
+| `text.get` | `label` | The words the game shows for the label now, or nil. | `text.get("26806143")` |
+| `text.label` | `words` | A new label of this resource's own with these words: its hash (8 hex digits). | `text.label("Open rides")` |
+| `text.hash` | `name` | A label name's hash (8 hex digits), or nil. | `text.hash("SETTINGS")` |
 
 Surfaces: `left`/`menu` or `hud`/`right`. Width clamped to 4–120 columns. Up to 40 rows like `{band="title", spans={{0,"Score","good"}}}`. Bands: plain (default), title, selected, rule, head. First 32 spans per row: column 0–200, text up to 200 characters, optional colour (text, heading, dim, value, good, warn, accent, red or `{r,g,b}` with channels 0–255). Prefer ASCII for the fallback renderer.
 

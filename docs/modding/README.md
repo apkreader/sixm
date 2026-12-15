@@ -63,6 +63,7 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Looks | | `skin.set`, `skin.reset` |
 | Screen and keys | | `ui.show`, `ui.notify`, `input` |
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
+| The game's phone | | apps of your own in it: [phone](game-phone.md) |
 | Saved data | `store.get`, `store.set` | |
 | Fights | the `impact` event; return `false` to cancel a hit | |
 
@@ -100,6 +101,7 @@ the map, and making people or props.
 | [`resources/chat`](../../apps/sixm-server/resources/chat) | commands, a text box, talking both ways |
 | [`resources/car`](../../apps/sixm-server/resources/car) | cars for players |
 | [`examples/nui_demo`](../../examples/nui_demo) | a web page in the game |
+| [`examples/phone_demo`](../../examples/phone_demo) | apps in the game's own phone, menus included |
 | [`examples/sixm_bridge`](../../examples/sixm_bridge) | does what FiveM scripts can't, for them |
 | [`examples/fivem_port`](../../examples/fivem_port) | one FiveM script, ported two ways |
 | [`examples/native_mod`](../../examples/native_mod) | a native mod with a menu, a map marker and a car |
