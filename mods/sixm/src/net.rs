@@ -354,7 +354,6 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         puppets::unseen::reset();
         #[cfg(windows)]
         crate::rig::drive::session_end();
-        n.wanted = crate::wanted::Sharing::new();
         n.client = Some(client);
         CONNECTION.fetch_add(1, Ordering::Relaxed);
         n.story_notice = None;
@@ -654,6 +653,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    net().wanted.stop(m);
     crate::tp::disconnected(m);
     puppets::purge_streamed(m);
     objects::clear(m);
@@ -1080,6 +1080,7 @@ pub fn tick(m: &Mod) {
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
     autojoin_tick(m);
     let mut n = net();
+    n.wanted.maintain(m, Instant::now());
     if n.client.is_none() { npcs::retry_restore(m); }
     let mut dropped = None;
     let mut progress = n.progress;

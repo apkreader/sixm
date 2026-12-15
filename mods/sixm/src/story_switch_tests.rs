@@ -26,6 +26,9 @@ struct Title {
     loading: bool,
     resumes: u32,
     max_wanted: i32,
+    stars: i32,
+    police_ignore: bool,
+    wanted_disabled: bool,
     cleared_wanted: Vec<Vec<u64>>,
     world_applied: bool,
     bare: bool,
@@ -47,7 +50,13 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::IS_SCREEN_FADED_IN => out[0] = (!t.loading).into(),
             n::PLAYER_PED_ID if !t.loading => out[..2].copy_from_slice(&[100, 200]),
             n::_REQUEST_STORY_RESUME => t.resumes += 1,
-            n::CLEAR_PLAYER_WANTED_LEVEL => t.cleared_wanted.push(args.to_vec()),
+            n::GET_PLAYER_WANTED_LEVEL => out[0] = t.stars as u64,
+            n::SET_POLICE_IGNORE_PLAYER => t.police_ignore = args[2] != 0,
+            n::_SET_DISABLE_PLAYER_WANTED_LEVEL => t.wanted_disabled = args[2] != 0,
+            n::CLEAR_PLAYER_WANTED_LEVEL => {
+                t.cleared_wanted.push(args.to_vec());
+                t.stars = 0;
+            }
             n::GET_MAX_WANTED_LEVEL => out[0] = t.max_wanted as u64,
             n::SET_MAX_WANTED_LEVEL => t.max_wanted = args[0] as i32,
             n::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER => t.world_applied = true,
@@ -213,6 +222,39 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     sharing.respawned(&m, player, &view);
     TITLE.with_borrow(|t| {
         assert_eq!(t.cleared_wanted, [vec![100, 200]]);
+        assert_eq!(t.max_wanted, 3);
+    });
+
+    // The title can reassert the previous pursuit after a single clear.
+    TITLE.with_borrow_mut(|t| t.stars = 3);
+    sharing.respawned(&m, player, &view);
+    TITLE.with_borrow(|t| {
+        assert!(t.police_ignore && t.wanted_disabled, "police can reacquire the revived player");
+        assert_eq!((t.stars, t.max_wanted), (0, 0));
+    });
+
+    TITLE.with_borrow_mut(|t| t.stars = 3);
+    sharing.maintain(&m, Instant::now());
+    TITLE.with_borrow(|t| assert_eq!(t.stars, 0, "the previous pursuit came back"));
+    let later = Instant::now() + Duration::from_secs(2);
+    sharing.maintain(&m, later);
+    TITLE.with_borrow_mut(|t| {
+        assert!(!t.police_ignore && !t.wanted_disabled);
+        assert_eq!(t.max_wanted, 3);
+        t.stars = 2;
+    });
+    sharing.maintain(&m, later);
+    TITLE.with_borrow(|t| assert_eq!(t.stars, 2, "a new pursuit must be possible"));
+
+    // Even when death already brought the stars to zero the police may
+    // still be targeting us. Disconnecting must undo both overrides.
+    sharing.died(&m, player);
+    TITLE.with_borrow(|t| assert_eq!(t.stars, 0));
+    sharing.respawned(&m, player, &view);
+    TITLE.with_borrow(|t| assert!(t.police_ignore && t.wanted_disabled));
+    sharing.stop(&m);
+    TITLE.with_borrow(|t| {
+        assert!(!t.police_ignore && !t.wanted_disabled);
         assert_eq!(t.max_wanted, 3);
     });
 

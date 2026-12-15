@@ -54,6 +54,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | native | what we saw |
 |---|---|
 | `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)` | Tested in Free Roam with two players. The second player inherited the higher wanted level when they entered the same car. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/). |
+| `void SET_POLICE_IGNORE_PLAYER(Ped ped, bool ignore)` | Tested during Free Roam respawn together with clearing wanted stars. Police stopped targeting the revived player. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/). |
 
 ## MISC
 

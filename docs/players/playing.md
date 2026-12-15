@@ -41,8 +41,9 @@ leave naturally. Story Mode uses the game's normal amounts.
 
 In Free Roam, joining a shared vehicle can give you the highest wanted
 level among its occupants. This needs support from both clients and the
-server. Getting out leaves your stars in place. You can lose them normally,
-and respawning clears them.
+server. Getting out leaves your stars in place. You can lose them normally.
+If you die while wanted, respawning clears your stars. Police ignore you
+for one second after you respawn so the old chase doesn't start again.
 
 These controls assume the server runs the corresponding supplied resources.
 A host can choose a different chat, for example, or no spawn menu at all.

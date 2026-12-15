@@ -2,7 +2,7 @@
 
 SixM's workspace specifies GPL-3.0-or-later. Read the [project licence](../../LICENSE).
 
-- The wanted level native's arguments were checked against the local LAW
+- The wanted level and police targeting calls were checked against the local LAW
   catalog and [Kerosene's wanted level research](https://kerosene.gg/research/player/wanted-level/).
 - The Free Roam shop handler was identified using LeonidaPedia's
   [World Shops](https://www.leonidapedia.wiki/code/app?p=worldshops) index.

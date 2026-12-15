@@ -1527,6 +1527,12 @@ pub mod law {
     pub const _SET_CUSTOM_LAW_DISPATCH_RESPONSE: u64 = 0x668d3d67ff63065d;
     /// `void _SET_PED_LAW_BEHAVIOUR(Entity p0, int p1)`
     pub const _SET_PED_LAW_BEHAVIOUR: u64 = 0x0e8bd0b87e6522a1;
+    /// `void SET_POLICE_IGNORE_PLAYER(Ped ped, bool ignore)`
+    ///
+    /// Tested during Free Roam respawn together with clearing wanted stars. Police stopped targeting the
+    /// revived player. Layout from the LAW catalog and Kerosene
+    /// (https://kerosene.gg/research/player/wanted-level/).
+    pub const SET_POLICE_IGNORE_PLAYER: u64 = 0x3cdc5451252f7504;
     /// `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)`
     ///
     /// Tested in Free Roam with two players. The second player inherited the higher wanted level when they
@@ -5455,6 +5461,7 @@ pub use player::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER;
 pub use player::SET_PLAYER_MODEL;
 pub use player::SET_PLAYER_SIMULATE_AIMING;
 pub use player::SET_PLAYER_TARGETING_MODE;
+pub use law::SET_POLICE_IGNORE_PLAYER;
 pub use audio::SET_POSITION_FOR_NULL_CONV_PED;
 pub use ped::SET_RAGDOLL_BLOCKING_FLAGS;
 pub use misc::SET_RAIN;
@@ -6965,6 +6972,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("LAW", "_REPORT_CRIME", 0xf787567009fc7988),
     ("LAW", "_SET_CUSTOM_LAW_DISPATCH_RESPONSE", 0x668d3d67ff63065d),
     ("LAW", "_SET_PED_LAW_BEHAVIOUR", 0x0e8bd0b87e6522a1),
+    ("LAW", "SET_POLICE_IGNORE_PLAYER", 0x3cdc5451252f7504),
     ("LAW", "_RAISE_PLAYER_WANTED_LEVEL", 0x88c97e5e37d82c5f),
     ("LOCALIZATION", "GET_CURRENT_LANGUAGE", 0x397ca033246e825a),
     ("MAP", "BLIP_ADD_FOR_COORDS", 0x09692ffdaab262ac),

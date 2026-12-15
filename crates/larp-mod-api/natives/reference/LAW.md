@@ -58,7 +58,7 @@
 | 2901BF954B911492 |  | slots `-` -> `-` |  | title+0x3e90f30 |
 | 307EF1D689D879F5 |  | slots `-` -> `-` |  | title+0x3e90f70 |
 | 9D9CD2CF2AE9AF0E |  | slots `-` -> `-` |  | title+0x3e90fb0 |
-| 3CDC5451252F7504 |  | slots `q q i` -> `-` |  | title+0x3e90ff0 |
+| 3CDC5451252F7504 | SET_POLICE_IGNORE_PLAYER | void SET_POLICE_IGNORE_PLAYER(Ped ped, bool ignore) | ours | Tested during Free Roam respawn together with clearing wanted stars. Police stopped targeting the revived player. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/). |
 | 29D7CBBB791D763F |  | slots `i i` -> `-` |  | title+0x3e91070 |
 | 70B8F3167CBC667E |  | slots `i i q` -> `-` |  | title+0x3e910c0 |
 | 412FBFBBAD843E28 |  | slots `i f` -> `-` |  | title+0x3e91120 |

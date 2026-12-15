@@ -597,6 +597,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
         // Both instant resurrection and a later revival reach this edge.
         if was_dead {
             wanted.respawned(m, player, view);
+        } else {
+            wanted.died(m, player);
         }
         puppets::local_changed();
     }

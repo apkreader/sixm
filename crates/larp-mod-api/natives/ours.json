@@ -2503,6 +2503,7 @@
   {"name": "HAS_ANIM_DICT_LOADED", "hash": "0xff64bf35d8009017", "return_type": "bool", "params": [{"type": "int", "name": "dict"}], "comment": "Live 2026-12-14: dict as joaat of its name; true a frame or two after REQUEST_ANIM_DICT for the dictionaries tried.", "refines": true, "tested": true}
  ],
  "LAW": [
+  {"name": "SET_POLICE_IGNORE_PLAYER", "hash": "0x3cdc5451252f7504", "return_type": "void", "params": [{"type": "Ped", "name": "ped"}, {"type": "bool", "name": "ignore"}], "comment": "Tested during Free Roam respawn together with clearing wanted stars. Police stopped targeting the revived player. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/).", "tested": true},
   {"name": "_RAISE_PLAYER_WANTED_LEVEL", "hash": "0x88c97e5e37d82c5f", "return_type": "void", "params": [{"type": "Ped", "name": "ped"}, {"type": "int", "name": "level"}], "comment": "Tested in Free Roam with two players. The second player inherited the higher wanted level when they entered the same car. Layout from the LAW catalog and Kerosene (https://kerosene.gg/research/player/wanted-level/).", "tested": true}
  ],
  "PLAYER": [

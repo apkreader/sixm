@@ -2635,6 +2635,10 @@ pub mod law {
     pub fn set_ped_law_behaviour(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
         m.call(crate::natives::law::_SET_PED_LAW_BEHAVIOUR, &Args::new().guid(p0).int(p1)).map(|_| ())
     }
+    /// `void SET_POLICE_IGNORE_PLAYER(Ped ped, bool ignore)`
+    pub fn set_police_ignore_player(m: &Mod, ped: Guid, ignore: bool) -> Option<()> {
+        m.call(crate::natives::law::SET_POLICE_IGNORE_PLAYER, &Args::new().guid(ped).bool(ignore)).map(|_| ())
+    }
     /// `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)`
     pub fn raise_player_wanted_level(m: &Mod, ped: Guid, level: i32) -> Option<()> {
         m.call(crate::natives::law::_RAISE_PLAYER_WANTED_LEVEL, &Args::new().guid(ped).int(level)).map(|_| ())

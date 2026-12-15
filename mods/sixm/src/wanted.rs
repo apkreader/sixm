@@ -1,6 +1,6 @@
 //! Vehicle occupants share stars when both sides negotiate SHARED_WANTED.
 //! The title handles escape. A Free Roam respawn starts a new life without stars.
-//! Raise native signature: Kerosene, https://kerosene.gg/research/player/wanted-level/
+//! Wanted and police native signatures: Kerosene, https://kerosene.gg/research/player/wanted-level/
 use crate::{objects, puppets, world};
 use larp_mod_api::{Guid, Mod, script};
 use larp_net::{Client, PlayerState, View, flags, world::SHARED_WANTED};
@@ -44,7 +44,38 @@ fn raise_to(current: i32, requested: i32, cap: i32) -> Option<i32> {
     ((1..=6).contains(&requested) && (0..=6).contains(&cap) && target > current).then_some(target)
 }
 
+// A single clear can leave an active pursuit targeting the revived player.
+// Keep the reset local and bounded, even if the server doesn't share stars.
+struct PursuitReset {
+    player: Guid,
+    cap: Option<i32>,
+    until: Instant,
+}
+
+impl PursuitReset {
+    fn apply(&self, m: &Mod) {
+        if self.cap.is_some() {
+            script::player::set_max_wanted_level(m, 0);
+        }
+        script::law::set_police_ignore_player(m, self.player, true);
+        script::player::set_disable_player_wanted_level(m, self.player, 1);
+        script::player::clear_player_wanted_level(m, self.player);
+    }
+
+    fn restore(self, m: &Mod) {
+        script::player::set_disable_player_wanted_level(m, self.player, 0);
+        script::law::set_police_ignore_player(m, self.player, false);
+        if let Some(cap) = self.cap
+            && script::player::get_max_wanted_level(m).is_none_or(|current| current == 0)
+        {
+            script::player::set_max_wanted_level(m, cap);
+        }
+    }
+}
+
 pub(crate) struct Sharing {
+    chased: bool,
+    reset: Option<PursuitReset>,
     checked: Option<Instant>,
     sent: Option<(u32, i32, Instant)>,
     handled: Option<Instant>,
@@ -53,9 +84,21 @@ pub(crate) struct Sharing {
 impl Sharing {
     pub(crate) const fn new() -> Self {
         Self {
+            chased: false,
+            reset: None,
             checked: None,
             sent: None,
             handled: None,
+        }
+    }
+
+    pub(crate) fn died(&mut self, m: &Mod, player: Guid) {
+        self.stop(m);
+        if crate::story::free(m) {
+            self.chased = script::player::get_player_wanted_level(m, player).is_some_and(|n| n > 0);
+            if self.chased {
+                script::player::clear_player_wanted_level(m, player);
+            }
         }
     }
 
@@ -63,12 +106,52 @@ impl Sharing {
         // Never carry an unconsumed offer from the previous life into this one.
         self.sent = None;
         self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
-        if crate::story::free(m) {
+        let chased = std::mem::take(&mut self.chased);
+        if !crate::story::free(m) {
+            return;
+        }
+        if !chased && script::player::get_player_wanted_level(m, player).unwrap_or(0) <= 0 {
             script::player::clear_player_wanted_level(m, player);
+            return;
+        }
+        let reset = PursuitReset {
+            player,
+            cap: script::player::get_max_wanted_level(m).filter(|n| (1..=6).contains(n)),
+            until: Instant::now() + Duration::from_secs(1),
+        };
+        reset.apply(m);
+        self.reset = Some(reset);
+    }
+
+    fn finish(&mut self, m: &Mod) {
+        if let Some(reset) = self.reset.take() {
+            reset.restore(m);
+        }
+    }
+
+    pub(crate) fn stop(&mut self, m: &Mod) {
+        self.finish(m);
+        *self = Self::new();
+    }
+
+    // Run before teleports and other early returns can skip the sharing tick.
+    pub(crate) fn maintain(&mut self, m: &Mod, now: Instant) {
+        let Some(reset) = &self.reset else { return };
+        if now >= reset.until
+            || !crate::story::free(m)
+            || larp_mod_api::game::player_ped(m) != Some(reset.player)
+        {
+            self.finish(m);
+        } else {
+            reset.apply(m);
         }
     }
 
     pub(crate) fn tick(&mut self, m: &Mod, client: &Client, view: &View) {
+        if self.reset.is_some() {
+            self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
+            return;
+        }
         if view.mod_bits & SHARED_WANTED == 0 {
             return;
         }
