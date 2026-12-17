@@ -817,6 +817,10 @@ fn clear_replicas(m: &Mod) {
     crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
+    // Neither Radio key stays armed past the connection that armed it: the
+    // next server has to say so again before the mic is taken for radio.
+    crate::voice::set_radio_armed(false);
+    crate::voice::set_radio2_armed(false);
 }
 
 /// `f` with the client, if there is one.
@@ -1316,6 +1320,7 @@ pub fn tick(m: &Mod) {
                 crate::radio::reset();
                 crate::server_radio::reset();
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
                 let story = crate::story::active(m);
@@ -1368,16 +1373,18 @@ pub fn tick(m: &Mod) {
                 let gone = crate::npcs::clear_stuck(m, client, &ids);
                 m.log(&format!("npcs: traffic cleanup asked for {} stuck, {gone} taken away", ids.len()));
             }
-            // The server says whether the player is on a radio channel: only then does the Radio key do anything.
+            // The server says whether the player is on a radio channel, for each Radio key: only then
+            // does that key do anything. A server from before the second key sends one boolean.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"
             {
-                crate::voice::set_radio_armed(
-                    args.first().and_then(|v| v.as_bool()).unwrap_or(false),
-                );
+                let (first, second) = crate::voice::armed_by(args);
+                crate::voice::set_radio_armed(first);
+                crate::voice::set_radio2_armed(second);
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::server_radio::reset();
             }
             // The server's own radio station: its name, or null when it went off the air.

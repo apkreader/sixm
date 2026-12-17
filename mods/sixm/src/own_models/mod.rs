@@ -4,6 +4,7 @@
 mod commands;
 mod fit;
 mod format;
+mod grow;
 mod hook;
 mod swaps;
 mod watch;
@@ -232,6 +233,14 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Grow(on) => {
+            hook::GROW_ON.store(on, Release);
+            return Ok(format!(
+                "growing {} for future loads{}",
+                if on { "on" } else { "off" },
+                if on { "" } else { ": larger parts stay stock, others are fitted in place" }
+            ));
+        }
         Command::Server(on) => {
             s.server_off = !on;
             s.stuck = false;

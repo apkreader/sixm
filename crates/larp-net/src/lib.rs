@@ -998,6 +998,191 @@ mod tests {
         assert_eq!(heard_seqs(&talk, 1), [9]);
     }
 
+    /// Two Radio keys, a net each: a frame sent with the second key reaches the `radio2`
+    /// channels and the talk ones and never a `radio` channel, and the first key's frame the
+    /// other way round. A plain frame from the same player reaches neither, only those near.
+    #[test]
+    fn each_radio_key_reaches_only_its_own_channels() {
+        use server::VoiceHow::{Listen, Radio, Radio2, Talk};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        // Far apart (range 30 m): only the channels bring them together.
+        let ((driver, d), (crew, c), (site, s), (both, b), (quiet, q), (alone, _)) = (
+            place(&addr, &handle, "driver", 0.0),
+            place(&addr, &handle, "crew", 100.0),
+            place(&addr, &handle, "site", 200.0),
+            place(&addr, &handle, "both", 300.0),
+            place(&addr, &handle, "quiet", 400.0),
+            place(&addr, &handle, "alone", 500.0),
+        );
+        for (who, channel, how) in [
+            (d, 1, Radio),
+            (d, 2, Radio2),
+            (d, 3, Listen),
+            (c, 1, Talk),
+            (s, 2, Talk),
+            (b, 1, Listen),
+            (b, 2, Listen),
+            (q, 3, Talk),
+        ] {
+            assert!(handle.join_voice_channel_as(who, channel, how));
+        }
+        driver.send_voice_radio(1, vec![1]);
+        driver.send_voice_radio2(2, vec![2]);
+        driver.send_voice(3, vec![3]);
+        assert_eq!(
+            heard_seqs(&crew, 1),
+            [1],
+            "the crew net hears the first key only"
+        );
+        assert_eq!(
+            heard_seqs(&site, 1),
+            [2],
+            "the site net hears the second key only"
+        );
+        assert_eq!(
+            heard_seqs(&both, 2),
+            [1, 2],
+            "a member of both hears each key's frame"
+        );
+        // Everyone on a channel hears whatever their word; the listen-only channel no key opens.
+        assert!(quiet.take_voice().is_empty() && alone.take_voice().is_empty());
+        // The plain frame reached only those near, and nobody was near.
+        for c in [&crew, &site, &both, &quiet, &alone] {
+            assert!(c.take_voice().is_empty(), "no plain frame goes far");
+        }
+        // A talk member's frames reach their net with either key or none, and a key they have no
+        // channel for is dropped: it never opens the microphone to those near.
+        crew.send_voice_radio2(4, vec![4]);
+        crew.send_voice_radio(6, vec![6]);
+        crew.send_voice(5, vec![5]);
+        assert_eq!(
+            heard_seqs(&driver, 1),
+            [5],
+            "a frame with a key the player has no channel for is dropped"
+        );
+        assert_eq!(heard_seqs(&both, 1), [5]);
+        assert!(
+            site.take_voice().is_empty()
+                && driver.take_voice().is_empty()
+                && both.take_voice().is_empty()
+        );
+    }
+
+    /// A game from before the second key never takes its bit, so it is not told of a `radio2`
+    /// channel, cannot send the new tag, and still has the first key as it was.
+    #[test]
+    fn a_game_from_before_the_second_key_works_as_it_did() {
+        use server::VoiceHow::{Radio, Radio2, Talk};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        let old =
+            Client::connect_without_radio2(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let o = id_of(&old);
+        old.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| handle.player(o).is_some_and(|p| p.1.is_some()));
+        assert!(
+            old.radio_voice() && !old.radio2_voice(),
+            "it has the first key and not the second"
+        );
+        let (far, f) = place(&addr, &handle, "far", 100.0);
+        assert!(
+            handle.join_voice_channel_as(f, 1, Talk) && handle.join_voice_channel_as(f, 2, Talk)
+        );
+        // A radio2 channel is no radio to it: nothing is told, and its frames with the second key never leave.
+        assert!(handle.join_voice_channel_as(o, 2, Radio2));
+        old.send_voice_radio2(1, vec![1]);
+        assert!(handle.join_voice_channel_as(o, 1, Radio));
+        old.send_voice_radio(2, vec![2]);
+        assert_eq!(
+            heard_seqs(&far, 1),
+            [2],
+            "the first key works, the second sent nothing"
+        );
+        let mut told = Vec::new();
+        until(|| {
+            for e in old.events() {
+                if let Event::Script { name, args } = e
+                    && name == server::VOICE_RADIO_EVENT
+                {
+                    told.push(
+                        args.iter()
+                            .map(|a| a.as_bool().unwrap())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            told.last().is_some_and(|t| t[0])
+        });
+        assert!(
+            told.iter().all(|t| t.get(1) == Some(&false)),
+            "never told it has a radio2 channel: {told:?}"
+        );
+        assert!(far.take_voice().is_empty());
+    }
+
+    /// A player is told, in the one event, whether each key is live: the first argument is the
+    /// first key and is what a game from before the second key reads; the second is the second key.
+    #[test]
+    fn the_server_tells_a_player_when_each_radio_key_is_live() {
+        use server::VoiceHow::{Listen, Radio, Radio2, Talk};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        let (client, a) = place(&addr, &handle, "a", 0.0);
+        let settle = |last: [bool; 2]| {
+            let mut told = Vec::new();
+            until(|| {
+                for e in client.events() {
+                    if let Event::Script { name, args } = e
+                        && name == server::VOICE_RADIO_EVENT
+                    {
+                        assert_eq!(args.len(), 2, "both keys, always");
+                        told.push([args[0].as_bool().unwrap(), args[1].as_bool().unwrap()]);
+                    }
+                }
+                told.last() == Some(&last)
+            });
+            told
+        };
+        // A talk or listen entry is neither radio.
+        assert!(
+            handle.join_voice_channel_as(a, 1, Talk) && handle.join_voice_channel_as(a, 2, Listen)
+        );
+        assert!(handle.join_voice_channel_as(a, 3, Radio2));
+        assert_eq!(
+            settle([false, true]),
+            [[false, true]],
+            "only the second key, told at once"
+        );
+        assert!(handle.join_voice_channel_as(a, 4, Radio));
+        assert_eq!(settle([true, true]).last(), Some(&[true, true]));
+        assert!(handle.leave_voice_channel(a, 3));
+        assert_eq!(
+            settle([true, false]).last(),
+            Some(&[true, false]),
+            "the second ends, the first stays"
+        );
+        assert!(handle.join_voice_channel_as(a, 4, Radio2));
+        assert_eq!(
+            settle([false, true]).last(),
+            Some(&[false, true]),
+            "one channel changing word moves a key to the other"
+        );
+        assert!(handle.leave_voice_channel(a, 4));
+        assert_eq!(
+            settle([false, false]).last(),
+            Some(&[false, false]),
+            "leaving"
+        );
+    }
+
     /// The server tells a player when they have a radio channel and when
     /// they have none, which is when their Radio key starts and stops doing
     /// anything: not for a talk or listen entry, and on every way a radio
@@ -2425,7 +2610,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GESTURES | world::GESTURE_READY, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GESTURES | world::GESTURE_READY, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
