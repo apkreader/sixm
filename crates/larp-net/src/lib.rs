@@ -31,6 +31,7 @@ pub mod list;
 pub mod names;
 pub mod meet;
 pub mod nearby;
+pub mod ping;
 mod outbox;
 pub mod portmap;
 pub mod socket;
@@ -245,6 +246,40 @@ mod tests {
         b.close();
         assert!(wait_for(&a, |v| v.players.is_empty()).players.is_empty(), "a saw b leave");
         drop(a);
+        drop(server);
+    }
+
+    /// The phone in a player's hand reaches the others while it is out; a
+    /// game from before the bit sends none, and its states still pass.
+    #[test]
+    fn the_phone_in_hand_reaches_others_and_an_old_game_sends_none() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+        let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+        let addr = server.addr.to_string();
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        assert_ne!(wait_for(&a, |v| v.id.is_some()).mod_bits & world::PHONE_HELD, 0);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let bob = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        let old = Client::connect_without_phone(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let vo = wait_for(&old, |v| v.id.is_some());
+        assert_eq!(vo.mod_bits & world::PHONE_HELD, 0);
+        let old_id = vo.id.unwrap();
+
+        b.send_state(PlayerState { seq: 1, pos: [1.0, 0.0, 0.0], phone: Some(9), ..PlayerState::default() });
+        let va = wait_for(&a, |v| v.states.get(&bob).is_some_and(|s| s.0.phone == Some(9)));
+        assert_eq!(va.states[&bob].0.phone, Some(9));
+        // The old game hears the state; it reads no phone in it (it cannot).
+        assert!(wait_for(&old, |v| v.states.contains_key(&bob)).states.contains_key(&bob));
+        b.send_state(PlayerState { seq: 2, pos: [1.0, 0.0, 0.0], phone: None, ..PlayerState::default() });
+        let va = wait_for(&a, |v| v.states.get(&bob).is_some_and(|s| s.0.seq == 2));
+        assert_eq!(va.states[&bob].0.phone, None, "put away");
+
+        old.send_state(PlayerState { seq: 1, pos: [2.0, 0.0, 0.0], phone: Some(13), ..PlayerState::default() });
+        let va = wait_for(&a, |v| v.states.contains_key(&old_id));
+        assert_eq!(va.states[&old_id].0.pos, [2.0, 0.0, 0.0]);
+        assert_eq!(va.states[&old_id].0.phone, None, "not agreed, not sent");
+        drop((a, b, old));
         drop(server);
     }
 
@@ -2358,7 +2393,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::GRAPPLE | world::LOCAL_POPULATION, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::GRAPPLE | world::LOCAL_POPULATION, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();

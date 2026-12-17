@@ -31,10 +31,14 @@ pub const STREAM_FILES: u32 = 2048;
 /// near a car tuned to it, and tells it the station's name (`sixm:station`). A
 /// player who turned server radio off withholds it, and gets neither.
 pub const STATION_AUDIO: u32 = 4096;
+/// The state of the phone in a player's hand, in their states
+/// ([`crate::proto::PlayerState::phone`], the `"PH01"` extension): a game
+/// that sends it and shows it on the copies of others.
+pub const PHONE_HELD: u32 = 8192;
 /// The held player's visual pose during a close-range grapple.
 pub const GRAPPLE: u32 = 524288;
 /// Dispatch officers shared from a nearby player's pursuit on the usual ped stream.
-pub const DISPATCH: u32 = 8192;
+pub const DISPATCH: u32 = 1048576;
 /// Accept an existing officer as ambient after the pursuit leaves the scene.
 pub const DISPATCH_HANDOFF: u32 = 16384;
 /// Pair a former dispatch driver with its verified parked car on handoff.
@@ -62,9 +66,9 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
     }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(id, _)| id)
 }
 
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION; // MAP stays off
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 19] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, GRAPPLE, DISPATCH, DISPATCH_HANDOFF, PATROL_RETURN, PATROL_APPROACH, EMERGENCY_VEHICLES, LOCAL_POPULATION];
+const FEATURES: [u32; 20] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, GRAPPLE, DISPATCH, DISPATCH_HANDOFF, PATROL_RETURN, PATROL_APPROACH, EMERGENCY_VEHICLES, LOCAL_POPULATION];
 
 /// The Police category also contains story characters. Only the dispatch
 /// models in the bundled list qualify for the population ownership exception.
@@ -204,7 +208,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION));
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
         assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
@@ -237,7 +241,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION));
     }
     #[test]
     fn dispatch_requires_both_offers_and_only_recognizes_dispatch_models() {
@@ -297,6 +301,15 @@ mod tests {
             "a bit of its own: it does not ride on another"
         );
         assert_eq!(accepted(None), None);
+    }
+    #[test]
+    fn phone_held_needs_both_sides() {
+        // An old game offers no such bit; an old server answers without it.
+        assert_eq!(accepted(Some(COMPACT_POSE | COMPACT_STATE)).unwrap() & PHONE_HELD, 0);
+        assert_eq!(accepted(Some(offer_without(PHONE_HELD).unwrap())).unwrap() & PHONE_HELD, 0);
+        assert_eq!(negotiate(offer_without(PHONE_HELD).unwrap(), offer()).unwrap() & PHONE_HELD, 0);
+        assert_eq!(accepted(offer()).unwrap() & PHONE_HELD, PHONE_HELD);
+        assert_eq!(accepted(Some(PHONE_HELD)), Some(PHONE_HELD), "a bit of its own: it does not ride on another");
     }
     #[test]
     fn stream_files_need_both_sides() {

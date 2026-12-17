@@ -1975,6 +1975,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         }
 
         crate::fivem::new_frame();
+        // The phone in the player's hand changed state (phone_held reads it
+        // each tick): told before the frame's tick.
+        if let Some(state) = crate::phone_held::take_change() {
+            rt.fire_all(m, "phone_state", &[Json::from(state), Json::from(crate::phone_held::name(state))]);
+        }
         rt.input(m);
         crate::nui::controller_tick(m);
         let names: Vec<String> = rt.running.keys().cloned().collect();
@@ -4402,6 +4407,12 @@ fn radio_api(vm: &Vm) -> Result<(), String> {
 /// Purely local; what an app does is still the server's to decide.
 fn phone_api(vm: &Vm) -> Result<(), String> {
     vm.function("phone", "available", |_, ()| Ok(crate::game_phone::available()))?;
+    // The phone in the player's hand: its state number (-1 away) and the
+    // state's name, nil for a number not seen yet; nil, nil before the game
+    // has been read.
+    vm.function("phone", "state", |_, ()| {
+        Ok(crate::phone_held::state().map_or((None, None), |s| (Some(s), crate::phone_held::name(s))))
+    })?;
     let owner = vm.name().to_owned();
     vm.function("phone", "take", move |_, (app, on): (String, Option<bool>)| {
         let app = crate::game_phone::parse_app(&app)
@@ -4777,6 +4788,21 @@ mod input_tests {
         assert_eq!(s.read_text("editor"), "y");
         s.feed_text(false, "\r", 0);
         assert!(s.read_text("editor").is_empty());
+    }
+
+    #[test]
+    fn phone_state_gives_the_number_and_the_name_of_a_state_seen() {
+        let vm = Vm::new("phone", Limits::CLIENT, |_| {}).unwrap();
+        super::phone_api(&vm).unwrap();
+        let read = |state| {
+            crate::phone_held::set_read(state);
+            vm.eval("local n, name = phone.state() return tostring(n) .. ' ' .. tostring(name)").unwrap()
+        };
+        assert_eq!(read(None), "nil nil");
+        assert_eq!(read(Some(13)), "13 camera");
+        assert_eq!(read(Some(-1)), "-1 away");
+        assert_eq!(read(Some(7)), "7 nil");
+        crate::phone_held::set_read(None);
     }
 
     fn editor() -> (Vm, Rc<RefCell<Shared>>) {

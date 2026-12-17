@@ -3380,7 +3380,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let anticheat = hub(&shared).anticheat.clone();
     let from = conn.remote_address();
     let late = || Error::Protocol("did not join in time".into());
-    let (mut send, mut recv) = waiting.until(conn.accept_bi()).await.ok_or_else(late)?.map_err(|e| Error::Io(e.to_string()))?;
+    let (mut send, mut recv) = match waiting.until(conn.accept_bi()).await.ok_or_else(late)? {
+        Ok(streams) => streams,
+        // A browser's ping closes before its hello: not worth a line.
+        Err(e) if crate::ping::closed_as_ping(&e) => return Ok(()),
+        Err(e) => return Err(Error::Io(e.to_string())),
+    };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
     let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
@@ -4201,6 +4206,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 || peer.last_state_seq.is_some_and(|prev| {
                                     let d=state.seq.wrapping_sub(prev); d==0 || d >= 1u32<<31
                                 }) { continue; }
+                            // The phone in hand only from a game that agreed to send it.
+                            if peer.mod_bits & crate::world::PHONE_HELD == 0 {
+                                state.phone = None;
+                            }
                             // A passenger's independent world pose is not the authority on
                             // where the car is. Admit new links near the car; maintain an
                             // already-admitted link using the owner's accepted pose when fresh.
@@ -4515,7 +4524,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::GRAPPLE | crate::world::LOCAL_POPULATION));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::GRAPPLE | crate::world::LOCAL_POPULATION));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

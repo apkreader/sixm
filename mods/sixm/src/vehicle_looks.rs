@@ -2809,14 +2809,20 @@ mod tests {
         let car = Guid { low: 7, high: 8 };
         let mut copy = plain_copy();
         let mut patrol = PatrolLooks::default();
-        let want = versioned(
-            1,
-            &make_looks(
-                0x900,
-                0x99,
+        // A live patrol has no script spawn record. Use an actual police
+        // model and kit so the regular car's preset rules still apply.
+        let (model, kit, preset) = POLICE_BASES[1];
+        copy.looks.model = model;
+        copy.presets.push((preset, kit));
+        let want = VehicleLooks {
+            model,
+            version: 1,
+            ..make_looks(
+                kit,
+                preset,
                 vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
-            ),
-        );
+            )
+        };
         let wrong = VehicleLooks { model: 42, ..want.clone() };
         for looks in [None, Some(&wrong)] {
             patrol.bind(car, want.model, 5, looks, t);

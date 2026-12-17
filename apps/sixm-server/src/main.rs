@@ -306,6 +306,10 @@ enum Command {
         /// A path's driver opens two doors for S of every 2S seconds.
         #[arg(long, default_value_t = 0.0)]
         doors_every: f32,
+        /// On foot, the phone in hand: out on its home screen, then the
+        /// camera, then a call, then away, this many seconds each (0: never).
+        #[arg(long, default_value_t = 0.0)]
+        phone_every: f32,
         /// The weapon the bot carries (a hash in hex).
         #[arg(long, default_value = "0", value_parser = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16))]
         weapon: u64,
@@ -622,7 +626,7 @@ fn main() {
         Some(Command::Check) => host_check::before(args, &given),
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
+            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, phone_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
         }) => {
             if rig.requested() { return rig.run(&server); }
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
@@ -633,7 +637,7 @@ fn main() {
                 },
                 None => None,
             };
-            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, wait_rider };
+            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, phone_every, weapon, wait_rider };
             let fight = Fight { hit, hit_every, shoot_npcs, damage, die_every, own_car };
             let event = match event_plan(event, event_args, event_every) {
                 Ok(e) => e,
@@ -1496,6 +1500,7 @@ struct Moves {
     aim_every: f32,
     weapon: u64,
     doors_every: f32,
+    phone_every: f32,
     wait_rider: bool,
 }
 
@@ -1519,6 +1524,10 @@ impl Moves {
             }
         }
         if s.flags & f::IN_VEHICLE == 0 {
+            if self.phone_every > 0.0 {
+                // Home screen, camera, a call, away.
+                s.phone = [Some(9), Some(13), Some(4), None][(t / self.phone_every) as usize % 4];
+            }
             // A jump lasts about 0.8 s.
             if self.jump_every > 0.0 && t % self.jump_every < 0.8 {
                 s.flags |= f::JUMPING;
