@@ -474,7 +474,7 @@ enum Cmd {
     Ping(u32),
     State(PlayerState),
     Pose(u32, Vec<u8>),
-    Grapple(crate::grapple::Frame),
+    Grapple(crate::grapple::Frame, bool),
     ObjectPose(u32, u32, Vec<u8>),
     ThingAt(crate::proto::ThingMotion),
     Radio(EntityRef, u32, VehicleRadio),
@@ -805,7 +805,13 @@ impl Client {
     }
 
     pub fn send_grapple(&self, frame: crate::grapple::Frame) {
-        let _ = self.cmd.send(Cmd::Grapple(frame));
+        let _ = self.cmd.send(Cmd::Grapple(frame, false));
+    }
+
+    /// Ask the server to recheck a grip on this pose without another swing.
+    /// A server with the original relay still gets the pose.
+    pub fn renew_grapple(&self, frame: crate::grapple::Frame) {
+        let _ = self.cmd.send(Cmd::Grapple(frame, true));
     }
 
     /// Where a thing we let go of is now, while it moves.
@@ -986,6 +992,17 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.shut();
     }
+}
+
+fn grapple_datagram(bits: u32, id: u32, frame: &crate::grapple::Frame, renew: bool) -> Option<Vec<u8>> {
+    if frame.actor != id || bits & crate::world::GRAPPLE == 0 {
+        return None;
+    }
+    let mut bytes = frame.encode()?;
+    if renew && bits & crate::world::GRAPPLE_RENEW != 0 && frame.pose.starts_with(b"SXR2") {
+        bytes[0] = crate::grapple::RENEW_TAG;
+    }
+    Some(bytes)
 }
 
 /// The datagram for a frame of our voice. One taken with a Radio key held (`key`)
@@ -1171,7 +1188,7 @@ async fn run(
             v.discord = discord;
             v.things_enabled = offer_things && things == Some(true);
             v.street_session = street_session.filter(|_| street);
-            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0) & !not_offered;
+            v.mod_bits = crate::world::accepted(mod_v1.map(|bits| bits & !not_offered)).unwrap_or(0);
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
@@ -1204,9 +1221,10 @@ async fn run(
     }
     let _ = events.send(Event::Connected { id, players: players.len() });
 
-    let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
-    let grapple = lock(&view).mod_bits & crate::world::GRAPPLE != 0;
-    let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
+    let features = lock(&view).mod_bits;
+    let compact_poses = features & crate::world::COMPACT_POSE != 0;
+    let grapple = features & crate::world::GRAPPLE != 0;
+    let compact_states = features & crate::world::COMPACT_STATE != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
@@ -1255,8 +1273,8 @@ async fn run(
                 Some(Cmd::Pose(seq, pose)) => {
                     out.send(Kind::Pose(Thing::Player(0)), crate::proto::encode_pose(0, seq, &pose).into());
                 }
-                Some(Cmd::Grapple(frame)) => {
-                    if grapple && frame.actor == id && let Some(bytes) = frame.encode() {
+                Some(Cmd::Grapple(frame, renew)) => {
+                    if let Some(bytes) = grapple_datagram(features, id, &frame, renew) {
                         let _ = conn.send_datagram(bytes.into());
                     }
                 }
@@ -2013,6 +2031,33 @@ fn a_things_place_only_moves_forward() {
     assert_eq!(x(&v), 5.0);
     for late in [to(2, 1, 9.0), to(2, 2, 9.0), to(1, 3, 9.0), to(2, 3, f32::NAN)] { v.thing_moved(&late); }
     assert_eq!(x(&v), 5.0);
+}
+
+#[test]
+fn only_a_grip_on_a_supporting_server_uses_the_renewal_tag() {
+    use crate::world::{GRAPPLE, GRAPPLE_RENEW};
+    let both = GRAPPLE | GRAPPLE_RENEW;
+    let mut pose = vec![7; 128];
+    pose[..4].copy_from_slice(b"SXR2");
+    let mut frame = crate::grapple::Frame {
+        actor: 2,
+        target: 3,
+        seq: 4,
+        offset: [0., 0.6],
+        turn: 0.,
+        pose: pose.into(),
+    };
+    let mut plain = frame.encode().unwrap();
+    assert_eq!(grapple_datagram(GRAPPLE_RENEW, 2, &frame, true), None);
+    assert_eq!(grapple_datagram(both, 3, &frame, true), None);
+    assert_eq!(grapple_datagram(GRAPPLE, 2, &frame, true).unwrap(), plain);
+    assert_eq!(grapple_datagram(both, 2, &frame, false).unwrap(), plain);
+    plain[0] = crate::grapple::RENEW_TAG;
+    assert_eq!(grapple_datagram(both, 2, &frame, true).unwrap(), plain);
+    for other in [b"".as_slice(), b"HIT1SXR2", b"OUT1\0\0SXR2"] {
+        frame.pose = other.into();
+        assert_eq!(grapple_datagram(both, 2, &frame, true), frame.encode());
+    }
 }
 
 #[cfg(test)]

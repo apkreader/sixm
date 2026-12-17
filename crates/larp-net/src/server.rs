@@ -4532,9 +4532,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                     }
                 }
-                Ok(bytes) if bytes.first() == Some(&crate::grapple::TAG) => {
-                    if grab_frames.take() && let Some(f) = crate::grapple::Frame::decode(&bytes)
-                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f)
+                Ok(bytes) if matches!(bytes.first(), Some(&crate::grapple::TAG | &crate::grapple::RENEW_TAG)) => {
+                    if grab_frames.take() && let Some((f, bytes, renew)) = crate::grapple::Frame::from_actor(bytes, negotiated)
+                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f, renew)
                     {
                         out.direct(&conn, Lane::Pose, bytes);
                     }
@@ -4962,7 +4962,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::GRAPPLE_RENEW | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

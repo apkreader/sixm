@@ -15,6 +15,7 @@ pub(crate) use placement::{Contact, Facing, Placement};
 const HIT: &[u8; 4] = b"HIT1";
 const EXIT: &[u8; 4] = b"OUT1";
 pub(crate) const GRIP_GAP: Duration = Duration::from_millis(140);
+const RENEW_EVERY: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -71,12 +72,27 @@ fn rotate([x, y]: [f32; 2], heading: f32) -> [f32; 2] {
 #[derive(Default)]
 pub(super) struct Sending {
     last: Option<(u32, u32)>,
+    last_renewal: Option<Instant>,
     exiting: bool,
     rig: Option<(Guid, u32)>,
     motion: Motion,
 }
 
 impl Sending {
+    // A brief gap still looks like a grip, but only the native pair can
+    // renew the relay. Keep one clock across targets to bound retries.
+    fn renew_grip(&mut self, breakaway: Option<Duration>, now: Instant) -> bool {
+        if breakaway.is_some()
+            || self
+                .last_renewal
+                .is_some_and(|at| now.saturating_duration_since(at) < RENEW_EVERY)
+        {
+            return false;
+        }
+        self.last_renewal = Some(now);
+        true
+    }
+
     fn release(&self, actor: u32, next: Option<u32>) -> Option<u32> {
         let (old, target) = self.last?;
         (old == actor && next != Some(target)).then_some(target)
@@ -190,7 +206,11 @@ impl Sending {
                         &format!("target={target} pose={seq}"),
                     );
                 }
-                client.send_grapple(f);
+                if self.renew_grip(age, Instant::now()) {
+                    client.renew_grapple(f);
+                } else {
+                    client.send_grapple(f);
+                }
             }
         } else if let Some((target, ped)) = hit
             && let Some(f) = self.capture(m, me, (actor, target, ped), seq, |_| Phase::Hit)
@@ -753,6 +773,32 @@ mod tests {
             at,
             Some((now, at))
         ));
+    }
+
+    #[test]
+    fn renewal_is_paced_across_target_changes_and_stalls() {
+        let mut sending = Sending::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(sending.renew_grip(None, start));
+        sending.last = Some((1, 2));
+        assert!(!sending.renew_grip(None, at(45)));
+        sending.last = Some((1, 3));
+        assert!(!sending.renew_grip(None, at(179)));
+        assert!(sending.renew_grip(None, at(180)));
+        assert!(sending.renew_grip(None, at(9000)));
+        assert!(!sending.renew_grip(None, at(9001)));
+    }
+
+    #[test]
+    fn a_gap_or_push_cannot_renew_even_when_the_pose_still_shows_a_grip() {
+        let mut sending = Sending::default();
+        let now = Instant::now();
+        let gap = Some(Duration::from_millis(45));
+        assert_eq!(phase(gap, 0.6), Phase::Grip);
+        assert!(!sending.renew_grip(gap, now));
+        assert!(!sending.renew_grip(Some(GRIP_GAP), now));
+        assert!(sending.renew_grip(None, now));
     }
 
     #[test]
