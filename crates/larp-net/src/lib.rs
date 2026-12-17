@@ -2329,7 +2329,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -2626,6 +2626,161 @@ mod tests {
         assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
         a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 5);
         assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+    }
+
+    #[test]
+    fn local_population_is_shared_even_when_the_group_leader_is_far_away() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let far = join("far");
+        let first = id_of(&far);
+        let source = join("near");
+        let second = id_of(&source);
+        let viewer = join("viewer");
+        let third = id_of(&viewer);
+        let send = |seq| {
+            for (client, x) in [(&far, 0.), (&source, 300.), (&viewer, 310.)] {
+                client.send_state(PlayerState { health: 200, seq, pos: [x, 0., 0.], ..Default::default() });
+            }
+        };
+        send(1);
+        until(|| viewer.view().population_source == Some(second) && source.view().population_source == Some(second));
+        assert_eq!(viewer.view().population_leader, Some(first));
+        send(2);
+        until(|| source.view().states.get(&third).is_some_and(|(s, _)| s.seq == 2)
+            && viewer.view().states.get(&second).is_some_and(|(s, _)| s.seq == 2));
+
+        for (c, model) in [(&source, 10), (&viewer, 20)] {
+            c.share(ObjectKind::Ped, model, [306., 0., 0.], 0., 1);
+            c.share(ObjectKind::Vehicle, model + 1, [309., 0., 0.], 0., PARKED_TAG | 1);
+            // An ordinary object is a barrier on this connection's reliable stream.
+            c.spawn_object(ObjectKind::Vehicle, model + 2, [301., 0., 0.], 0.);
+        }
+        let ready = |v: &View| [12, 22].iter().all(|model| v.objects.values().any(|o| o.model == *model));
+        for client in [&source, &viewer] {
+            let view = wait_for(client, ready);
+            let mut models: Vec<_> = view.objects.values().map(|o| o.model).collect();
+            models.sort_unstable();
+            assert_eq!(models, [10, 11, 12, 22]);
+        }
+        let late = join("late");
+        let view = wait_for(&late, ready);
+        assert!(ready(&view));
+        assert_eq!(view.objects, viewer.view().objects);
+        // Keep the existing IDs when the game that supplied them leaves.
+        let ids: Vec<_> = view.objects.values().filter(|o| o.model == 10 || o.model == 11).map(|o| o.id).collect();
+        assert_eq!(ids.len(), 2);
+        source.close();
+        until(|| ids.iter().all(|id| viewer.view().objects.get(id).is_some_and(|o| o.owner == third && o.owner_epoch == 1)));
+    }
+
+    #[test]
+    fn local_population_removes_a_culled_ped_from_both_games_on_the_same_street() {
+        let (_rt, _server, addr) = serve();
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let viewer = Client::connect(&addr, "viewer", Identity::generate().unwrap()).unwrap();
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        source.send_state(state);
+        viewer.send_state(PlayerState { pos: [10., 0., 0.], ..state });
+        until(|| source.view().population_source == Some(owner) && viewer.view().population_source == Some(owner));
+
+        source.share(ObjectKind::Ped, 10, [5., 0., 0.], 0., 1);
+        let shared = wait_for(&viewer, |v| !v.objects.is_empty());
+        let id = shared.objects.values().next().unwrap().id;
+        source.send_object_state(id, PlayerState { model: 10, pos: [5., 0., 0.], ..state });
+        until(|| viewer.view().object_states.contains_key(&id));
+        source.culled_object(id);
+        // A reliable message after the cull distinguishes removal from transfer.
+        source.spawn_object(ObjectKind::Vehicle, 12, [12., 0., 0.], 0.);
+        for game in [&source, &viewer] {
+            let view = wait_for(game, |v| v.objects.values().any(|o| o.model == 12));
+            assert!(view.objects.values().any(|o| o.model == 12));
+            assert!(!view.objects.contains_key(&id) && !view.object_states.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn local_population_hands_a_culled_ped_to_the_source_of_its_new_street() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let west = join("west");
+        let owner = id_of(&west);
+        let viewer = join("viewer");
+        let follower = id_of(&viewer);
+        let east = join("east");
+        let next = id_of(&east);
+        assert!(follower < next);
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        for (c, x) in [(&west, 0.), (&viewer, 20.), (&east, 150.)] {
+            c.send_state(PlayerState { pos: [x, 0., 0.], ..state });
+        }
+        until(|| west.view().population_source == Some(owner) && viewer.view().population_source == Some(owner)
+            && east.view().population_source == Some(next));
+        // The follower is closer and joined earlier, but the ped crossed into the east street.
+        west.share(ObjectKind::Ped, 10, [70., 0., 0.], 0., 1);
+        let shared = wait_for(&east, |v| !v.objects.is_empty());
+        let id = shared.objects.values().next().unwrap().id;
+        west.send_object_state(id, PlayerState { model: 10, pos: [80., 0., 0.], ..state });
+        until(|| east.view().object_states.contains_key(&id));
+        west.culled_object(id);
+        let view = wait_for(&viewer, |v| v.objects.get(&id).is_some_and(|o| o.owner != owner));
+        assert_eq!(view.objects.get(&id).map(|o| (o.owner, o.owner_epoch)), Some((next, 1)));
+    }
+
+    #[test]
+    fn local_population_sources_receive_the_same_junction_assignment() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "west", Identity::generate().unwrap()).unwrap();
+        let west = id_of(&a);
+        let b = Client::connect(&addr, "east", Identity::generate().unwrap()).unwrap();
+        let east = id_of(&b);
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        a.send_state(state);
+        b.send_state(PlayerState { pos: [150., 0., 0.], ..state });
+        until(|| a.view().population_adjacent == [east] && b.view().population_adjacent == [west]);
+        assert_eq!(a.view().population_source, Some(west));
+        assert_eq!(b.view().population_source, Some(east));
+        for (c, model) in [(&a, 10), (&b, 20)] {
+            c.share(ObjectKind::Ped, model, [75., 0., 0.], 0., 1);
+            c.share(ObjectKind::Vehicle, model + 1, [80., 0., 0.], 0., PARKED_TAG | 1);
+            c.spawn_object(ObjectKind::Vehicle, model + 2, [55., 0., 0.], 0.);
+        }
+        let ready = |v: &View| [12, 22].iter().all(|model| v.objects.values().any(|o| o.model == *model));
+        let v = wait_for(&a, ready);
+        assert!(ready(&v));
+        let mut models: Vec<_> = v.objects.values().map(|o| o.model).collect();
+        models.sort_unstable();
+        assert_eq!(models, [10, 12, 21, 22]);
+        assert_eq!(wait_for(&b, ready).objects, v.objects);
+    }
+
+    #[test]
+    fn local_population_returns_to_group_rules_with_an_older_player() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "first", Identity::generate().unwrap()).unwrap();
+        let first = id_of(&a);
+        let b = Client::connect(&addr, "second", Identity::generate().unwrap()).unwrap();
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        a.send_state(state);
+        b.send_state(state);
+        until(|| b.view().population_source == Some(first));
+        let old = Client::connect_without_local_population(&addr, "older", Identity::generate().unwrap()).unwrap();
+        let old_id = id_of(&old);
+        assert_eq!(old.view().mod_bits & world::LOCAL_POPULATION, 0);
+        old.send_state(state);
+        a.send_state(PlayerState { seq: 2, ..state });
+        b.send_state(PlayerState { seq: 2, ..state });
+        until(|| old.view().population_leader == Some(first)
+            && a.view().population_followers == 2 && b.view().population_source.is_none());
+        assert_eq!(old.view().population_source, None);
+        assert_eq!(a.view().population_source, None);
+        assert_eq!(b.view().population_leader, Some(first));
+        old.close();
+        until(|| !a.view().players.contains_key(&old_id));
+        a.send_state(PlayerState { seq: 3, ..state });
+        b.send_state(PlayerState { seq: 3, ..state });
+        until(|| b.view().population_source == Some(first));
     }
 
     #[test]

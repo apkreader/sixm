@@ -35,9 +35,28 @@ pub const STATION_AUDIO: u32 = 4096;
 /// ([`crate::proto::PlayerState::phone`], the `"PH01"` extension): a game
 /// that sends it and shows it on the copies of others.
 pub const PHONE_HELD: u32 = 8192;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD; // MAP stays off
+/// Accept a server-selected source for nearby pedestrians and traffic.
+pub const LOCAL_POPULATION: u32 = 32768;
+
+/// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
+/// The separate leave distance keeps the source stable near the boundary.
+pub const LOCAL_JOIN: f32 = 120.;
+pub const LOCAL_LEAVE: f32 = 140.;
+
+/// Use the same rule before offering an NPC or car and when admitting it.
+/// Streets can overlap. A bridge above one can have a different source.
+pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, [f32; 3])>) -> Option<u32> {
+    sources.filter_map(|(id, p)| {
+        let dz = p[2] - at[2];
+        let d2 = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + dz * dz;
+        (dz.abs() < 6. && d2 < 200. * 200.).then_some((id, d2))
+    }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(id, _)| id)
+}
+
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 13] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD];
+const FEATURES: [u32; 14] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION];
+
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -121,7 +140,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -152,7 +171,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION));
     }
     #[test]
     fn compact_voice_needs_both_sides() {

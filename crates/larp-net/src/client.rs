@@ -203,6 +203,9 @@ pub struct View {
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
     pub population_followers: u32,
+    /// The local street population source, or no override of the wide group.
+    pub population_source: Option<u32>,
+    pub population_adjacent: Vec<u32>,
 }
 
 impl View {
@@ -557,6 +560,11 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
         Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::COMPACT_VOICE), Ways::usual(), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_local_population(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::LOCAL_POPULATION), Ways::usual(), None)
     }
 
     /// A bot always asks for held items; the server decides. It plays no voice and no radio.
@@ -1160,6 +1168,11 @@ async fn run(
                 }
                 Some(ServerMsg::Left { id }) => {
                     let mut v = lock(&view);
+                    if v.population_source == Some(id) {
+                        v.population_source = None;
+                        v.population_adjacent.clear();
+                    }
+                    v.population_adjacent.retain(|other| *other != id);
                     v.remember_departure(id);
                     v.clear_peer_samples(id);
                     drop(v);
@@ -1250,9 +1263,16 @@ async fn run(
                     drop(v);
                     let _ = events.send(Event::Removed(object));
                 }
-                Some(ServerMsg::Population { leader, followers }) => {
+                Some(ServerMsg::Population { leader, followers, source, adjacent }) => {
                     let mut v = lock(&view);
                     (v.population_leader, v.population_followers) = (leader, followers);
+                    v.population_source = source.filter(|&owner| {
+                        v.mod_bits & crate::world::LOCAL_POPULATION != 0
+                            && (v.id == Some(owner) || v.players.contains_key(&owner))
+                    });
+                    v.population_adjacent = if v.population_source.is_some() {
+                        adjacent.into_iter().filter(|id| v.players.contains_key(id)).collect()
+                    } else { Vec::new() };
                 }
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
