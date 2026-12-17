@@ -1600,12 +1600,27 @@ mod tests {
     }
 
     #[test]
+    fn grapple_playback_requires_more_than_a_build_or_file_downloads() {
+        let (_rt, _server, addr) = serve();
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let cache = std::env::temp_dir().join("sixm-grapple-streams");
+        let files = Client::connect_streaming(&addr, "files", Identity::generate().unwrap(), None, Some(BUILD), false, cache).unwrap();
+        for c in [&bot, &files] {
+            let v = wait_for(c, |v| v.id.is_some());
+            assert!(v.id.is_some());
+            assert_ne!(v.mod_bits & world::SHOVE, 0);
+            assert_eq!(v.mod_bits & world::GRAPPLE, 0);
+        }
+    }
+
+    #[test]
     fn grapple_reaches_only_the_held_player_and_ends_on_release() {
         let (_rt, _server, addr) = serve();
-        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let join = |name| Client::connect_game(&addr, name, Identity::generate().unwrap(), None, Some(BUILD), false, std::env::temp_dir().join("sixm-grapple")).unwrap();
         let (a,b) = (join("actor"),join("held"));
-        let old = Client::connect_without_grapple(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let old = Client::connect_build(&addr, "old", Identity::generate().unwrap(), None, Some(BUILD)).unwrap();
         let (actor,target,legacy) = (id_of(&a), id_of(&b), id_of(&old));
+        assert_ne!(a.view().mod_bits & b.view().mod_bits & world::GRAPPLE, 0);
         assert_eq!(old.view().mod_bits & world::GRAPPLE, 0);
         for c in [&a,&b,&old] {
             c.send_state(PlayerState { seq:1, health:100, ..Default::default() });
@@ -2610,7 +2625,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GESTURES | world::GESTURE_READY, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GESTURES | world::GESTURE_READY, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();

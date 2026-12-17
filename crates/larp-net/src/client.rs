@@ -580,19 +580,25 @@ impl Client {
 
     /// Only the listed join button with a disclosure may opt into sharing.
     pub fn connect_listed(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None)
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None, crate::world::GRAPPLE)
     }
 
     /// As [`Client::connect_listed`], and takes the files a server offers (see [`crate::streams`]),
     /// kept in `cache`.
     pub fn connect_streaming(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)))
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE)
     }
 
-    fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
+    /// As [`Client::connect_streaming`], for the game that captures and plays
+    /// the held player's pose. Other callers, including the bridge, leave it off.
+    pub fn connect_game(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), 0)
+    }
+
+    fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>, withheld: u32) -> Result<Client, Error> {
         let share = share && fingerprint.is_some_and(|f| !f.trim().is_empty());
         let held = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
-        let withheld = if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STATION_AUDIO };
+        let withheld = withheld | if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STATION_AUDIO };
         let withheld = withheld | if OFFER_SOUNDS.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STREAM_SOUNDS };
         Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share, withheld), Ways::usual(), downloads)
     }
@@ -631,11 +637,6 @@ impl Client {
         Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::PHONE_HELD), Ways::usual(), None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn connect_without_grapple(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::GRAPPLE), Ways::usual(), None)
-    }
-
     /// A game from before [`crate::world::RADIO2_VOICE`]: it has the first Radio key and not the second.
     #[cfg(test)]
     pub(crate) fn connect_without_radio2(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
@@ -660,7 +661,7 @@ impl Client {
 
     /// A bot always asks for held items; the server decides. It plays no voice or radio and cannot accept invitations.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
-        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO|crate::world::GESTURES),Ways::usual(), None)
+        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO|crate::world::GESTURES|crate::world::GRAPPLE),Ways::usual(), None)
     }
 
     pub fn thing(&self, action:crate::proto::ThingAction) {
@@ -1132,10 +1133,6 @@ async fn run(
     let to = conn.remote_address();
     lock(&view).server = tls::peer_fingerprint(&conn);
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    // The relay can serve peers with playback support. Until the game can
-    // render the held player, only the protocol tests opt in here.
-    #[cfg(not(test))]
-    let withheld = withheld | crate::world::GRAPPLE;
     // What we left out of the offer stays off whatever the reply says.
     let streams = crate::world::STREAM_FILES | crate::world::STREAM_SOUNDS;
     let not_offered = if downloads.is_some() { withheld } else { withheld | streams };
