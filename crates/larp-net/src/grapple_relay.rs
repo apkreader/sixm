@@ -7,6 +7,8 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+// Allow the first on-foot updates to catch up with the reliable swing.
+const FIRST_STATES: Duration = Duration::from_secs(1);
 const LIFETIME: Duration = Duration::from_secs(8);
 // After expiry keep only the identity for one state freshness window.
 // An ordinary pose cannot renew it.
@@ -19,11 +21,19 @@ pub(super) struct Relay {
     renewed: Option<Instant>,
 }
 
+#[derive(PartialEq)]
+enum State {
+    Pending,
+    Active,
+    Suspended,
+}
+
 struct Aim {
     actor: MapViewer,
     target: MapViewer,
     at: Instant,
-    active: bool,
+    state: State,
+    last_grip: Option<Instant>,
     last: Option<u32>,
 }
 
@@ -91,19 +101,29 @@ impl Aim {
             actor,
             target,
             at: now,
-            active,
+            state: if active {
+                State::Active
+            } else {
+                State::Pending
+            },
+            last_grip: None,
             last: None,
         })
+    }
+
+    fn suspend(&mut self) {
+        if self.state == State::Active {
+            self.state = State::Suspended;
+        }
     }
 }
 
 impl Relay {
     pub(super) fn aim(&mut self, hub: &Hub, id: u32, session: u64, target: Option<u32>) {
-        // An unresolved swing suspends playback. Only the same live grip
-        // can recover it, and the swing does not extend the recovery window.
+        // A swing without a target cannot extend a hold or its recovery window.
         if target.is_none() {
             if let Some(aim) = &mut self.aim {
-                aim.active = false;
+                aim.suspend();
             }
             return;
         }
@@ -139,11 +159,16 @@ impl Relay {
             return false;
         }
         let age = now.saturating_duration_since(aim.at);
+        let limit = if aim.state == State::Pending {
+            FIRST_STATES
+        } else {
+            LIFETIME + RECOVERY
+        };
         if a.session != aim.actor.session
             || b.session != aim.target.session
             || a.view != aim.actor.view
             || b.view != aim.target.view
-            || age > LIFETIME + RECOVERY
+            || age > limit
         {
             self.aim = None;
             return false;
@@ -152,9 +177,18 @@ impl Relay {
         // must never re-open the pair or overwrite a later release.
         aim.last = Some(f.seq);
         let valid = pair(a, b);
-        aim.active &= valid && age <= LIFETIME;
+        if !valid || age > LIFETIME {
+            aim.suspend();
+            aim.last_grip = None;
+        }
+        // A targetless swing can interrupt the push, when no more grip
+        // renewals are sent. Only the recent grip's exit and release may
+        // finish. Neither extends the window or reopens playback.
+        let finishing = aim
+            .last_grip
+            .is_some_and(|at| now.saturating_duration_since(at) <= RECOVERY);
         if f.pose.is_empty() {
-            let send = aim.active;
+            let send = aim.state == State::Active || finishing;
             self.aim = None;
             return send;
         }
@@ -166,10 +200,18 @@ impl Relay {
                 .is_none_or(|at| now.saturating_duration_since(at) >= MIN_RENEWAL)
         {
             self.renewed = Some(now);
-            aim.active = true;
+            aim.state = State::Active;
             aim.at = now;
         }
-        aim.active
+        let push =
+            f.pose.starts_with(b"OUT1") && f.pose.get(6..).is_some_and(|p| p.starts_with(b"SXR2"));
+        if aim.state != State::Active {
+            return finishing && push;
+        }
+        if !push {
+            aim.last_grip = f.pose.starts_with(b"SXR2").then_some(now);
+        }
+        true
     }
 
     pub(super) fn recipient(
@@ -227,6 +269,75 @@ mod tests {
             turn: 0.,
             pose: b"SXR2grip"[..].into(),
         }
+    }
+
+    #[test]
+    fn a_never_verified_grab_has_only_one_second_to_get_in_reach() {
+        let (a, b) = players();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        for absent in [
+            MapViewer { pos: None, ..b },
+            MapViewer {
+                walking: false,
+                ..b
+            },
+            MapViewer {
+                pos: Some([50., 0., 0.]),
+                ..b
+            },
+        ] {
+            let mut relay = Relay::default();
+            relay.aim = Aim::new(a, absent, now);
+            assert!(!relay.forward(a, absent, &grip(1), true, at(900)));
+            relay.aim.as_mut().unwrap().suspend();
+            assert!(!relay.forward(a, b, &grip(2), true, at(1001)));
+            relay.aim = Aim::new(a, absent, at(1100));
+            assert!(relay.forward(a, b, &grip(3), true, at(2099)));
+            assert!(relay.forward(a, b, &grip(4), false, at(3200)));
+        }
+    }
+
+    #[test]
+    fn an_interrupted_grip_can_only_finish_while_recent_and_in_reach() {
+        let (a, b) = players();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let push = |seq| Frame {
+            pose: b"OUT1\0\0SXR2push"[..].into(),
+            ..grip(seq)
+        };
+        let release = Frame {
+            pose: [].into(),
+            ..grip(9)
+        };
+        let interrupted = || {
+            let mut relay = Relay::default();
+            relay.aim = Aim::new(a, b, now);
+            assert!(relay.forward(a, b, &grip(1), false, now));
+            relay.aim.as_mut().unwrap().suspend();
+            relay
+        };
+        let mut relay = interrupted();
+        assert!(!relay.forward(a, b, &grip(2), false, at(50)));
+        let hit = Frame {
+            pose: b"HIT1SXR2hit"[..].into(),
+            ..grip(3)
+        };
+        assert!(!relay.forward(a, b, &hit, false, at(100)));
+        assert!(relay.forward(a, b, &push(4), false, at(150)));
+        assert!(!relay.forward(a, b, &push(4), false, at(200)));
+        assert!(relay.forward(a, b, &release, false, at(250)));
+        assert!(!relay.forward(a, b, &grip(10), true, at(300)));
+
+        let mut relay = interrupted();
+        assert!(relay.forward(a, b, &push(2), false, at(1500)));
+        assert!(!relay.forward(a, b, &push(3), false, at(2001)));
+        assert!(!relay.forward(a, b, &release, false, at(2010)));
+        let mut relay = interrupted();
+        assert!(!relay.forward(a, MapViewer { pos: None, ..b }, &push(2), false, at(80)));
+        assert!(!relay.forward(a, b, &push(3), false, at(90)));
+        assert!(!relay.forward(a, b, &release, false, at(100)));
     }
 
     #[test]

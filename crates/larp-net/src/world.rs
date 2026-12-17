@@ -44,7 +44,7 @@ pub const LOCAL_POPULATION: u32 = 32768;
 /// The held player's visual pose during a close-range grapple.
 pub const GRAPPLE: u32 = 524288;
 /// A client can ask the server to recheck a continuing grip on a pose frame.
-pub const GRAPPLE_RENEW: u32 = 1 << 24;
+pub const GRAPPLE_RENEW: u32 = 1 << 25;
 /// A game that also takes FasterMP's own sounds (`.opus`) from a server's files
 /// ([`crate::streams`]), on top of [`STREAM_FILES`]. Without it a game is not offered them.
 /// Servers accept it; a game withholds it until it plays them.
@@ -227,6 +227,11 @@ mod tests {
         assert_eq!(accepted(None), None);
         assert_eq!(accepted(Some(MAP)), None);
         assert_eq!(accepted(Some(SHOVE | MAP)), Some(SHOVE));
+    }
+    #[test]
+    fn wanted_bit_cannot_renew_a_grip() {
+        let wanted = 1 << 24;
+        assert_eq!(accepted(Some(GRAPPLE | wanted)).unwrap() & GRAPPLE_RENEW, 0);
     }
     #[test]
     fn renewing_a_grab_requires_playback_and_both_offers() {

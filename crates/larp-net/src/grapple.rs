@@ -94,6 +94,14 @@ impl Frame {
 pub struct Held(Arc<std::collections::VecDeque<(Frame, Instant)>>);
 
 impl Held {
+    // An expired sample also makes active() return None. Check the wire release itself.
+    #[cfg(test)]
+    pub(crate) fn released(&self, actor: u32, seq: u32) -> bool {
+        self.0
+            .back()
+            .is_some_and(|(f, _)| f.actor == actor && f.seq == seq && f.pose.is_empty())
+    }
+
     pub fn active(&self, now: Instant) -> Option<(&Frame, Instant)> {
         let (f, at) = self.0.back()?;
         (!f.pose.is_empty() && now.saturating_duration_since(*at) < FRESH).then_some((f, *at))

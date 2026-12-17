@@ -1640,7 +1640,7 @@ mod tests {
         a.renew_grapple(held.clone());
         until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &held));
         a.send_grapple(grapple::Frame {seq:3, pose:Arc::from([]), ..frame.clone()});
-        until(|| b.view().held.active(Instant::now()).is_none());
+        until(|| b.view().held.released(actor, 3));
         a.melee(Some(legacy));
         a.send_grapple(grapple::Frame {target:legacy,seq:4,..frame.clone()});
         old.melee(Some(actor));
@@ -1669,9 +1669,17 @@ mod tests {
         let exit = grapple::Frame { seq: 3, pose: b"OUT1\0\0SXR2push"[..].into(), ..grip.clone() };
         a.send_grapple(exit.clone());
         until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &exit));
-        a.send_grapple(grapple::Frame { seq: 4, pose: Arc::from([]), ..grip });
-        until(|| b.view().held.active(Instant::now()).is_none());
         assert!(!b.events().iter().any(|e| matches!(e, Event::Melee { .. })));
+        // A swing with no target can arrive during the push, when there
+        // are no more grip renewals. The push and the release must finish.
+        a.melee(None);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: None } if *from == actor)));
+        std::thread::sleep(Duration::from_millis(45)); // one frame of the relay allowance
+        let push = grapple::Frame { seq: 4, pose: b"OUT1\x2d\0SXR2push"[..].into(), ..exit };
+        a.send_grapple(push.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &push));
+        a.send_grapple(grapple::Frame { seq: 5, pose: Arc::from([]), ..grip });
+        until(|| b.view().held.released(actor, 5));
     }
 
     /// A still player's states reach another 4-5 times a second, or with
