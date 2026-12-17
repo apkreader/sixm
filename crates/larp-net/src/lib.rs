@@ -22,6 +22,7 @@ mod idle;
 mod pose_change;
 pub mod fluxer;
 pub mod group_slots;
+pub mod grapple;
 pub mod host_release;
 pub mod identity;
 mod keyfile;
@@ -1381,6 +1382,35 @@ mod tests {
         (rt, server, addr)
     }
 
+    #[test]
+    fn grapple_reaches_only_the_held_player_and_ends_on_release() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a,b) = (join("actor"),join("held"));
+        let old = Client::connect_without_grapple(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let (actor,target,legacy) = (id_of(&a), id_of(&b), id_of(&old));
+        assert_eq!(old.view().mod_bits & world::GRAPPLE, 0);
+        for c in [&a,&b,&old] {
+            c.send_state(PlayerState { seq:1, health:100, ..Default::default() });
+        }
+        for c in [&a,&b,&old] { assert_eq!(wait_for(c,|v| v.states.len()==2).states.len(),2); }
+        let frame = grapple::Frame {actor,target,seq:1,offset:[0.,0.6],turn:0.,pose:vec![7;128].into()};
+        a.melee(Some(target));
+        until(|| b.events().iter().any(|e| matches!(e,Event::Melee { from, target: Some(to) } if *from == actor && *to == target)));
+        a.send_grapple(frame.clone());
+        let got = wait_for(&b,|v| v.held.active(Instant::now()).is_some());
+        assert_eq!(got.held.active(Instant::now()).map(|p|p.0),Some(&frame));
+        a.send_grapple(grapple::Frame {seq:2, pose:Arc::from([]), ..frame.clone()});
+        until(|| b.view().held.active(Instant::now()).is_none());
+        a.melee(Some(legacy));
+        a.send_grapple(grapple::Frame {target:legacy,seq:3,..frame.clone()});
+        old.melee(Some(actor));
+        old.send_grapple(grapple::Frame {actor:legacy,target:actor,seq:4,..frame});
+        until(|| a.events().iter().any(|e| matches!(e, Event::Melee { from,.. } if *from == legacy)));
+        assert!(old.view().held.active(Instant::now()).is_none());
+        assert!(a.view().held.active(Instant::now()).is_none());
+    }
+
     /// A still player's states reach another 4-5 times a second, or with
     /// the host's `idle_heartbeat = false` each of them (crate::idle).
     #[test]
@@ -2329,7 +2359,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::GRAPPLE, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
