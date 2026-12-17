@@ -53,6 +53,7 @@ pub enum Event {
     /// Player `from` did this to an entity of ours (our ped, an object we
     /// own): apply it.
     Impact { from: u32, impact: Impact },
+    Gesture { from: u32, token: u64, notice: crate::proto::GestureNotice, received: Instant },
     /// Player `from` started a melee attack (at player `target`).
     Melee { from: u32, target: Option<u32> },
     /// Player `id` died (killed by `killer`).
@@ -83,6 +84,7 @@ impl std::fmt::Display for Event {
             Event::Near => write!(f, "this server is on your own network: joining it directly"),
             Event::World(w) => write!(f, "world {:02}:{:02}, weather {:08x}, ambient {}", w.hour, w.minute, w.weather, if w.ambient { "on" } else { "off" }),
             Event::Impact { from, impact } => write!(f, "#{from}: {:?} on {:?} for {}", impact.kind, impact.target, impact.damage),
+            Event::Gesture { .. } => f.write_str("player interaction"),
             Event::Melee { from, target: Some(t) } => write!(f, "#{from} swings at #{t}"),
             Event::Melee { from, target: None } => write!(f, "#{from} swings"),
             Event::Died { id, killer: Some(k), .. } => write!(f, "#{id} was killed by #{k}"),
@@ -641,13 +643,18 @@ impl Client {
     }
 
     #[cfg(test)]
+    pub(crate) fn connect_without_gesture_ready(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::GESTURE_READY), Ways::usual(), None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn connect_without_local_population(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
         Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::LOCAL_POPULATION), Ways::usual(), None)
     }
 
-    /// A bot always asks for held items; the server decides. It plays no voice and no radio.
+    /// A bot always asks for held items; the server decides. It plays no voice or radio and cannot accept invitations.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
-        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO),Ways::usual(), None)
+        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO|crate::world::GESTURES),Ways::usual(), None)
     }
 
     pub fn thing(&self, action:crate::proto::ThingAction) {
@@ -717,6 +724,15 @@ impl Client {
     }
     pub fn enroll_street(&self, session:u64, request:u32, model:u64, pos:[f32;3], heading:f32) {
         if self.enrollment_session()==Some(session) { let _=self.cmd.send(Cmd::Msg(ClientMsg::EnrollStreet{session,request,model,pos,heading})); }
+    }
+
+    pub fn gesture(&self, other: u32, token: u64, action: crate::proto::GestureAction) {
+        let bits = lock(&self.view).mod_bits;
+        if bits & crate::world::GESTURES != 0
+            && (action != crate::proto::GestureAction::Ready || bits & crate::world::GESTURE_READY != 0)
+        {
+            let _ = self.cmd.send(Cmd::Msg(ClientMsg::Gesture { other, token, action }));
+        }
     }
 
     pub fn ping(&self, player: u32) {
@@ -1328,6 +1344,14 @@ async fn run(
                     }
                     v.looks.insert(from, items);
                     v.look_received.insert(from, Instant::now());
+                }
+                Some(ServerMsg::Gesture { from, token, notice }) => {
+                    let v = lock(&view);
+                    if v.mod_bits & crate::world::GESTURES != 0 && v.players.contains_key(&from)
+                        && (!matches!(notice, crate::proto::GestureNotice::Prepare(_)) || v.mod_bits & crate::world::GESTURE_READY != 0)
+                    {
+                        let _ = events.send(Event::Gesture { from, token, notice, received: Instant::now() });
+                    }
                 }
                 Some(ServerMsg::Melee { from, target }) => { let _ = events.send(Event::Melee { from, target }); }
                 Some(ServerMsg::Died { id, killer, weapon }) => { let _ = events.send(Event::Died { id, killer, weapon }); }

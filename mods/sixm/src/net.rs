@@ -802,6 +802,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 fn clear_replicas(m: &Mod) {
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
+    crate::gestures::clear(m);
     crate::tp::disconnected(m);
     puppets::forget_connection();
     puppets::purge_streamed(m);
@@ -1264,6 +1265,7 @@ pub fn tick(m: &Mod) {
             return;
         }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
+        crate::gestures::tick(m, client, &view_now, &events);
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
@@ -1418,7 +1420,7 @@ pub fn tick(m: &Mod) {
             // counted, said every [`OBJECTS_EVERY`].
             if !matches!(
                 e,
-                Event::PingedBy(_) | Event::Pong { .. } | Event::Script { .. }
+                Event::PingedBy(_) | Event::Pong { .. } | Event::Script { .. } | Event::Gesture { .. }
             ) && !objects_seen.count(&e, view_now.id, now)
             {
                 m.log(&format!("net: {e}"));

@@ -814,6 +814,18 @@ impl LookVariants {
     }
 }
 
+/// Both participants play their own half through normal pose sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Gesture { Kiss, HoldHands }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GestureAction { Invite(Gesture), Accept, Stop, Ready }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GestureNotice { Offered(Gesture), Started(Gesture), Ended, Prepare(Gesture) }
+
+pub const GESTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Hand cosmetics only. Headwear and radio keep their own paths.
 /// Bounds are wire limits, not evidence of a valid object or rig.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -856,6 +868,7 @@ pub struct ThingMotion { pub id:u64, pub rev:u64, pub seq:u32, pub pos:[f32;3] }
 pub enum ClientMsg {
     /// SHARED_WANTED only. Our own stars in the shared vehicle we occupy.
     Wanted { object: u32, level: u8 },
+    Gesture { other: u32, token: u64, action: GestureAction },
     Things { action: ThingAction },
     /// First thing sent: who this is (name, public key hex) and the version.
     Hello {
@@ -958,6 +971,7 @@ pub enum ServerMsg {
     PatrolParked { officer: u32, car: u32 },
     /// SHARED_WANTED only. A higher level from another confirmed occupant.
     Wanted { object: u32, from: u32, level: u8 },
+    Gesture { from: u32, token: u64, notice: GestureNotice },
     Thing { item: SmallThing },
     ThingGone { id: u64, rev: u64 },
     ModPage { page: crate::world::Page },

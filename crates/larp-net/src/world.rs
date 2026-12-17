@@ -43,6 +43,10 @@ pub const GRAPPLE: u32 = 524288;
 /// ([`crate::streams`]), on top of [`STREAM_FILES`]. Without it a game is not offered them.
 /// Servers accept it; a game withholds it until it plays them.
 pub const STREAM_SOUNDS: u32 = 2097152;
+/// Private invitations and responses for two players on foot.
+pub const GESTURES: u32 = 1 << 22;
+/// Wait for both players to line up before starting the gesture.
+pub const GESTURE_READY: u32 = 1 << 23;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
@@ -62,9 +66,9 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS; // MAP stays off
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 18] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, STREAM_SOUNDS];
+const FEATURES: [u32; 20] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, STREAM_SOUNDS, GESTURES, GESTURE_READY];
 
 /// The Police category also contains story characters. Only the dispatch
 /// models in the bundled list can be linked to parked patrol cars.
@@ -133,7 +137,8 @@ const _: () = {
     assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
-    let bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
+    let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
+    if bits & GESTURES == 0 { bits &= !GESTURE_READY; }
     (bits != 0).then_some(bits)
 }
 pub fn offer() -> Option<u32> {
@@ -204,7 +209,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY));
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
         assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
@@ -237,7 +242,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY));
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
@@ -335,6 +340,21 @@ mod tests {
         assert_eq!(negotiate(COMPACT_POSE | COMPACT_STATE, offer()).unwrap() & STATION_AUDIO, 0);
         assert_eq!(accepted(offer()).unwrap() & STATION_AUDIO, STATION_AUDIO);
         assert_eq!(accepted(Some(STATION_AUDIO)), Some(STATION_AUDIO), "a bit of its own: it does not ride on another");
+    }
+    #[test]
+    fn gestures_require_both_peers_and_never_alias_world_or_stream_features() {
+        let before = ENABLED & !(GESTURES | GESTURE_READY);
+        assert_eq!(accepted(Some(before)), Some(before));
+        assert_eq!(negotiate(before, offer()), Some(before));
+        assert_eq!(offer_without(GESTURES), Some(before));
+        assert_eq!(accepted(Some(GESTURES)), Some(GESTURES));
+        assert_eq!(accepted(Some(GESTURE_READY)), None);
+        assert_eq!(offer_without(GESTURE_READY), Some(before | GESTURES));
+        assert_eq!(negotiate(before | GESTURES, offer()), Some(before | GESTURES));
+        let ordinary = EMPTY_WORLD | STREAM_FILES | STREAM_SOUNDS | CAR_LOOKS;
+        assert_eq!(accepted(Some(ordinary)), Some(ordinary));
+        assert_eq!(accepted(Some(ordinary | GESTURE_READY)), Some(ordinary));
+        assert_eq!(negotiate(before, Some(GESTURES | GESTURE_READY)), None);
     }
     #[test]
     fn snapshot_checks() {

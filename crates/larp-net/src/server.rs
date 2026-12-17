@@ -355,10 +355,12 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 mod admin_moves;
 mod population;
 mod wanted;
+mod gestures;
 pub use admin_moves::Moves;
 
 struct Peer {
     mobility: admin_moves::Status,
+    gesture: Option<gestures::Link>,
     // For duplicate checks only. Scripts and role checks use info.key.
     claimed_key: String,
     admitted_at: Instant,
@@ -941,6 +943,7 @@ impl Hub {
             return true;
         }
         let Some(next_view)=me.mod_view.checked_add(1) else {return false};
+        self.end_gesture(id);
         self.retire_things(id);
         if let Some(view)=self.peers.get_mut(&id).and_then(|p|p.things.as_mut()) {
             for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
@@ -3858,8 +3861,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Passed on to the other players, for a link to the profile.
         let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
         h.retire_things(id);
+        h.end_gesture(id);
         let admitted_at = Instant::now();
         let stale = h.peers.insert(id, Peer {
+            gesture: None,
             mobility: Default::default(),
             claimed_key,
             fluxer: account.clone(),
@@ -4022,6 +4027,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut street_limit=Allowance::new(Some(Limit{burst:4.,every:Duration::from_millis(350)}));
     let mut vehicle_paint = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut vehicle_looks = Allowance::new(Some(Limit { burst: 24.0, every: Duration::from_millis(150) }));
+    let mut invites = Allowance::new(Some(Limit { burst: 1.0, every: Duration::from_secs(4) }));
     let mut actions = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(500) }));
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
     let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
@@ -4044,6 +4050,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if stars.take() && level <= 6 {
                             hub(&shared).report_wanted(id, session, object, level);
                         }
+                    }
+                    ClientMsg::Gesture { other, token, action } => {
+                        let allowed = !matches!(action, crate::proto::GestureAction::Invite(_)) || invites.take();
+                        hub(&shared).gesture(id, session, other, token, action, allowed);
                     }
                     ClientMsg::Things { action } => {
                         if actions.take() { hub(&shared).thing_action(id, session, action); }
@@ -4313,6 +4323,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(match killer { Some(k) => format!("#{id} was killed by #{k}"), None => format!("#{id} died") });
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
+                        h.end_gesture(id);
                         if let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_died();
                         }
@@ -4327,6 +4338,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
+                        h.end_gesture(id);
                         if let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_respawned(Instant::now());
                         }
@@ -4578,6 +4590,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 if peer.things_ready!=Some(true) { h.retire_things(id); }
                                 h.sync_things();
                             }
+                            h.check_gesture(id);
                             // Standing still: one now and then (crate::idle). The
                             // server's own record above is kept up all the same.
                             let beat = match idle.state(&state, Instant::now()) {
@@ -4661,7 +4674,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // Away for a moment: hold the place until the same key comes back.
     writer.abort();
-    hub(&shared).reset_things(id, session, false);
+    {
+        let mut h = hub(&shared);
+        if h.reset_things(id, session, false) { h.end_gesture(id); }
+    }
     let mine = |h: &Hub| h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id());
     if proven && ended == "away for a moment" {
         let until = Instant::now() + AWAY_HOLD;
@@ -4780,6 +4796,9 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
     let id = me.id;
     let (handed, removed, scripts) = {
         let mut h = hub(shared);
+        if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
+            h.end_gesture(id);
+        }
         let Some(peer) = take_if_current(&mut h.peers, id, |p| p.conn.stable_id() == connection) else { return false };
         h.retire_things(id);
         let zone = peer.zone;
@@ -4807,7 +4826,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

@@ -68,6 +68,14 @@ pub fn holding_input() -> bool {
     HOLDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// The list of interactions shares the input gate with the other menus.
+// Keep its ownership through the release of the key that closed it.
+static GESTURE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn gesture_input() -> bool {
+    GESTURE_INPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Default)]
 struct Claim {
     /// Native editor (None), or the input generation of the page that asked.
@@ -3147,7 +3155,7 @@ impl Runtime {
         let menu_text = crate::menu::wants_text() && !directory_ready;
         crate::nui::set_suspended(console_open || (menu_open && !directory_ready));
         let nui_capture = crate::nui::captures_game_input();
-        let (capture, text) = {
+        let (other, text) = {
             // Forced release retires input even if the page is still mounted.
             // The ordinary held-control grace below still applies.
             let mut s = self.shared.borrow_mut();
@@ -3162,12 +3170,16 @@ impl Runtime {
         // closed a box is still down that frame, and the title would take
         // it as a press of its own (Esc opens the pause menu).
         // (At most about two seconds, should a key read as stuck down.)
+        let gesture = !other && crate::gestures::choosing();
+        let capture = other || gesture;
         let keep = if capture || !self.capturing {
             self.releasing.reset();
             capture
         } else {
             self.releasing.hold(std::time::Instant::now(), held_controls(m))
         };
+        let owns_input = !other && (gesture || (keep && gesture_input()));
+        GESTURE_INPUT.store(owns_input, std::sync::atomic::Ordering::Relaxed);
         self.capture(m, keep);
         let hidden = self.shared.borrow().pad_hidden.values().fold(0, |all, b| all | b);
         if hidden != self.pad_hidden {

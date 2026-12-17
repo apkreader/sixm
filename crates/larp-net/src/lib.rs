@@ -2425,7 +2425,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GESTURES | world::GESTURE_READY, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -2570,6 +2570,137 @@ mod tests {
         assert!(offered("a.opus", &sound[..sound.len() - 1]).is_err(), "a sound cut short");
         assert!(offered("a.opus", b"OggS but not really").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gesture_requires_the_invited_peer_and_stays_private() {
+        use proto::{Gesture::Kiss, GestureAction::*, GestureNotice::*};
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a, b, spectator) = (join("one"), join("two"), join("three"));
+        let (aid, bid, sid) = (id_of(&a), id_of(&b), id_of(&spectator));
+        for (i,c) in [&a,&b,&spectator].into_iter().enumerate() {
+            c.send_state(PlayerState { seq: 1, health: 100, pos: [i as f32 * 0.4,0.,0.], ..Default::default() });
+        }
+        until(|| a.view().states.contains_key(&bid) && b.view().states.contains_key(&aid)
+            && a.view().states.contains_key(&sid));
+        let wait = |client: &Client, other, expected| until(|| client.events().iter().any(|e|
+            matches!(e, Event::Gesture { from, token: 7, notice, .. } if *from == other && *notice == expected)));
+        a.gesture(bid, 7, Invite(Kiss));
+        wait(&b, aid, Offered(Kiss));
+        spectator.gesture(aid, 7, Accept);
+        a.gesture(bid, 7, Accept);
+        b.gesture(aid, 8, Accept);
+        b.ping(aid);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Pong { .. })));
+        assert!(!a.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
+        b.gesture(aid, 7, Accept);
+        wait(&a, bid, Prepare(Kiss));
+        wait(&b, aid, Prepare(Kiss));
+        // The guest can be in reach before the asker sees the last step.
+        // A duplicate, a bystander or a stale token cannot supply the other half.
+        spectator.gesture(bid, 7, Ready);
+        a.gesture(bid, 8, Ready);
+        b.gesture(aid, 7, Ready);
+        b.gesture(aid, 7, Ready);
+        b.ping(aid);
+        until(|| {
+            let events = b.events();
+            assert!(!events.iter().any(|e| matches!(e, Event::Gesture { notice: Started(_), .. })));
+            events.iter().any(|e| matches!(e, Event::Pong { .. }))
+        });
+        a.gesture(bid, 7, Ready);
+        wait(&a, bid, Started(Kiss));
+        wait(&b, aid, Started(Kiss));
+        b.gesture(aid, 7, Stop);
+        wait(&a, bid, Ended);
+        wait(&b, aid, Ended);
+        b.gesture(aid, 7, Invite(Kiss));
+        wait(&a, bid, Offered(Kiss));
+        a.gesture(bid, 7, Accept);
+        wait(&a, bid, Prepare(Kiss));
+        wait(&b, aid, Prepare(Kiss));
+        b.gesture(aid, 7, Ready);
+        a.died(None, 0);
+        wait(&b, aid, Ended);
+        assert!(!spectator.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
+    }
+
+    #[test]
+    fn gesture_invite_to_a_peer_without_support_ends_only_for_the_sender() {
+        use proto::{Gesture::HoldHands, GestureAction::Invite, GestureNotice::Ended};
+        let (_rt, _server, addr) = serve();
+        let player = Client::connect(&addr, "player", Identity::generate().unwrap()).unwrap();
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let (me, other) = (id_of(&player), id_of(&bot));
+        assert_eq!(bot.view().mod_bits & (world::GESTURES | world::GESTURE_READY), 0);
+        assert_ne!(bot.view().mod_bits & world::EMPTY_WORLD, 0);
+        for c in [&player, &bot] {
+            c.send_state(PlayerState { seq: 1, health: 100, ..Default::default() });
+        }
+        until(|| player.view().states.contains_key(&other) && bot.view().states.contains_key(&me));
+        player.gesture(other, 7, Invite(HoldHands));
+        until(|| player.events().iter().any(|e| matches!(e,
+            Event::Gesture { from, token: 7, notice: Ended, .. } if *from == other
+        )));
+        assert!(!bot.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
+    }
+
+    #[test]
+    fn gesture_acceptance_still_starts_immediately_for_an_older_partner() {
+        use proto::{Gesture::Kiss, GestureAction::*, GestureNotice::*};
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "one", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect_without_gesture_ready(&addr, "two", Identity::generate().unwrap()).unwrap();
+        let (aid, bid) = (id_of(&a), id_of(&b));
+        assert_ne!(a.view().mod_bits & world::GESTURE_READY, 0);
+        assert_eq!(b.view().mod_bits & world::GESTURE_READY, 0);
+        for (c, x) in [(&a, 0.), (&b, 0.5)] {
+            c.send_state(PlayerState { seq: 1, health: 100, pos: [x, 0., 0.], ..Default::default() });
+        }
+        until(|| a.view().states.contains_key(&bid) && b.view().states.contains_key(&aid));
+        let wait = |client: &Client, expected| until(|| client.events().iter().any(|e|
+            matches!(e, Event::Gesture { token: 7, notice, .. } if *notice == expected)));
+        for (sender, guest, id, other) in [(&a, &b, aid, bid), (&b, &a, bid, aid)] {
+            sender.gesture(other, 7, Invite(Kiss));
+            wait(guest, Offered(Kiss));
+            guest.gesture(id, 7, Accept);
+            wait(sender, Started(Kiss));
+            wait(guest, Started(Kiss));
+            guest.gesture(id, 7, Stop);
+            wait(sender, Ended);
+            wait(guest, Ended);
+        }
+    }
+
+    #[test]
+    fn gesture_stops_when_players_separate_and_cannot_restart_at_a_distance() {
+        use proto::{Gesture::HoldHands, GestureAction::*, GestureNotice::*};
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "one", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "two", Identity::generate().unwrap()).unwrap();
+        let (aid, bid) = (id_of(&a), id_of(&b));
+        let at = |seq, x| PlayerState { seq, health: 100, pos: [x, 0., 0.], ..Default::default() };
+        a.send_state(at(1, 0.));
+        b.send_state(at(1, 0.7));
+        until(|| a.view().states.contains_key(&bid) && b.view().states.contains_key(&aid));
+        let wait = |client: &Client, token, expected| until(|| client.events().iter().any(|e|
+            matches!(e, Event::Gesture { token: t, notice, .. } if *t == token && *notice == expected)));
+        a.gesture(bid, 1, Invite(HoldHands));
+        wait(&b, 1, Offered(HoldHands));
+        b.gesture(aid, 1, Accept);
+        wait(&a, 1, Prepare(HoldHands));
+        wait(&b, 1, Prepare(HoldHands));
+        a.gesture(bid, 1, Ready);
+        b.gesture(aid, 1, Ready);
+        wait(&a, 1, Started(HoldHands));
+        wait(&b, 1, Started(HoldHands));
+        b.send_state(at(2, 4.));
+        wait(&a, 1, Ended);
+        wait(&b, 1, Ended);
+        b.gesture(aid, 2, Invite(HoldHands));
+        wait(&b, 2, Ended);
+        assert!(!a.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
     }
 
     #[test]
