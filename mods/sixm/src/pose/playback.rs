@@ -74,15 +74,10 @@ pub(super) fn allowed(npc: bool, id: u32, at: Instant) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(npc, id))
-        .and_then(|l| l.cut)
-        .is_none_or(|cut| at >= cut)
+        .is_none_or(|l| l.cut.is_none_or(|cut| at >= cut) && l.faded.is_none_or(|old| at > old))
 }
 pub(super) fn usable(id: u32, at: Instant) -> bool {
-    LANES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(false, id))
-        .is_none_or(|l| l.cut.is_none_or(|cut| at >= cut) && l.faded.is_none_or(|old| at > old))
+    allowed(false, id, at)
 }
 #[test]
 fn stale_pose_cannot_own_a_swing() {
@@ -95,6 +90,10 @@ fn stale_pose_cannot_own_a_swing() {
         .or_default()
         .faded = Some(at);
     assert!(!usable(id, at));
+    // The fallback path can redisplay the cached frame at full weight.
+    // It must honor the same fade as the swing and pose owner checks.
+    assert!(!allowed(false, id, at));
+    assert!(allowed(false, id, at + Duration::from_millis(1)));
     assert!(usable(id, at + Duration::from_millis(1)));
     reset(false, id);
 }
@@ -119,7 +118,9 @@ fn a_panic_elsewhere_does_not_take_the_poses_away() {
         .faded = Some(at);
     assert!(!usable(77, at));
     assert!(usable(77, at + Duration::from_millis(1)));
-    assert!(allowed(false, 77, at));
+    // Recover both the fade boundary and the first usable frame after it.
+    assert!(!allowed(false, 77, at));
+    assert!(allowed(false, 77, at + Duration::from_millis(1)));
     assert_eq!(
         flow(false).lines().filter(|l| l.contains("#77:")).count(),
         1
@@ -145,10 +146,11 @@ pub(crate) fn flow(clear: bool) -> String {
         out.join("\n")
     }
 }
+const ARRIVAL_PAD_MS: f64 = 22.;
 // Keep the old good-line curve. A long arrival gap needs room for the
 // next frame as well, and should not age out after just a few samples.
 fn reserve(last: f64, gap: f64) -> f64 {
-    let pad = if gap > 100. { 36. } else { 22. };
+    let pad = if gap > 100. { 36. } else { ARRIVAL_PAD_MS };
     (last - if last > 125. { 0.45 } else { 2. })
         .max(gap + pad)
         .clamp(100., 245.)
@@ -166,7 +168,7 @@ fn reserve_after_burst() {
 // Whether pose `b` shows what `a` did: the same rig, mask, placed bones and
 // clips, each rotation within two steps of the server's compact codec, each
 // placement within 2 mm, the playback stamp left out.
-fn unchanged(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn unchanged(a: &[u8], b: &[u8]) -> bool {
     let (Some(start), Some((_, n, _, body))) = (slots_start(b), unwire(b)) else { return false };
     if a.len() != b.len() || a.get(..start) != b.get(..start) {
         return false;
@@ -232,6 +234,39 @@ fn advance(prev: f64, dt: f64, goal: f64) -> f64 {
         prev + (goal - prev).clamp(dt * 0.85, dt * 1.15)
     }
 }
+
+// Small NPC poses can lack a clock. Allow two 100 ms rounds plus jitter,
+// then give the game's walk back over the same 100 ms as paired playback.
+pub(super) fn fallback_weight(npc: bool, clocked: bool, age: Duration) -> f32 {
+    if !npc || clocked {
+        return 1.;
+    }
+    let late = age.saturating_sub(Duration::from_millis(250));
+    (1. - late.as_secs_f32() / 0.1).max(0.)
+}
+
+// Player and officer stamps come from the same source clock during a
+// close arrest. Keep the two sides together even when NPC poses arrive
+// less often. Never follow a stale player lane or a different clock.
+fn contact_cursor(source: f64, now: Instant, owner: Option<(Instant, f64)>) -> Option<f64> {
+    let (at, cursor) = owner?;
+    (now.saturating_duration_since(at) <= Duration::from_millis(50)
+        && (-50.0..=350.0).contains(&(source - cursor)))
+    .then_some(cursor)
+}
+
+#[test]
+fn dispatch_contact_uses_only_a_current_player_cursor_on_the_same_clock() {
+    let now = Instant::now();
+    assert_eq!(contact_cursor(1200., now, Some((now, 1080.))), Some(1080.));
+    assert_eq!(contact_cursor(1200., now, Some((now, 10.))), None);
+    assert_eq!(
+        contact_cursor(1200., now, Some((now - Duration::from_millis(150), 1080.))),
+        None
+    );
+    assert_eq!(contact_cursor(1200., now, None), None);
+}
+
 pub(crate) fn cursor(
     view: &View,
     npc: bool,
@@ -258,6 +293,18 @@ pub(crate) fn cursor(
     if lanes.len() >= 512 && !lanes.contains_key(&key) {
         return None;
     }
+    let contact = if npc
+        && now.saturating_duration_since(latest.2) <= Duration::from_millis(350)
+        && let dispatch::Officer::Contact(owner) = dispatch::officer(view, id, now)
+        && let Some(lane) = lanes.get(&(false, owner))
+        && lane
+            .last
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) <= Duration::from_millis(350))
+    {
+        contact_cursor(source, now, lane.cursor)
+    } else {
+        None
+    };
     let l = lanes.entry(key).or_default();
     if l.last
         .is_some_and(|(t, _)| t > latest.2 || !q.iter().any(|p| p.2 == t))
@@ -305,7 +352,14 @@ pub(crate) fn cursor(
                         l.before_still.get_or_insert(was);
                     }
                 } else if let Some(r) = l.before_still.take() {
-                    l.reserve = l.reserve.min(reserve(r, gap));
+                    // The first movement can come anywhere between two idle
+                    // heartbeats (larp-net idle::MOST_APART, 250 ms). Keep
+                    // the gap for a late packet or an outage.
+                    let quiet = stamp.zip(old).is_some_and(|(a, b)| {
+                        let sent = diff(a, b);
+                        (1.0..=250.).contains(&sent) && gap <= sent + ARRIVAL_PAD_MS
+                    });
+                    l.reserve = l.reserve.min(reserve(r, if quiet { 0. } else { gap }));
                 }
             }
         } else {
@@ -318,8 +372,9 @@ pub(crate) fn cursor(
         // Position states may still be arriving throughout a pose outage.
         // Keep their cursor alive. Jumping to lead and back rewinds the body.
     }
-    let goal = source - l.reserve;
-    let ms = if cut.is_some_and(|c| l.cursor.is_some_and(|(t, _)| c > t)) {
+    let goal = contact.unwrap_or(source - l.reserve);
+    // A close pair must show the same instant even on the first frame.
+    let ms = if contact.is_some() || cut.is_some_and(|c| l.cursor.is_some_and(|(t, _)| c > t)) {
         goal
     } else {
         l.cursor.map_or(goal, |(at, prev)| {
@@ -434,6 +489,20 @@ pub(super) fn pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unclocked_npc_poses_cover_the_slow_feed_then_yield_to_native_motion() {
+        let weight = |ms| fallback_weight(true, false, Duration::from_millis(ms));
+        for ms in [0, 100, 200, 245] {
+            assert_eq!(weight(ms), 1.);
+        }
+        assert!(weight(275) < 1. && weight(275) > weight(325) && weight(325) > 0.);
+        assert_eq!(weight(350), 0.);
+        assert_eq!(weight(500), 0.);
+        for (npc, clocked) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(fallback_weight(npc, clocked, Duration::from_millis(450)), 1.);
+        }
+    }
+
     fn body(turn: f32) -> Vec<u8> {
         let mut body = vec![255; 6];
         for _ in 0..48 {
@@ -446,8 +515,7 @@ mod tests {
         }
         body
     }
-    #[test]
-    fn the_reserve_a_still_body_grew_goes_when_it_moves() {
+    fn reserve_after_still(wake_gap: u32, delay: u32) -> Vec<f64> {
         let mut view = View::default();
         let start = Instant::now();
         let mut q = std::collections::VecDeque::new();
@@ -455,12 +523,13 @@ mod tests {
         // Moving 45 ms apart, still 225 ms apart (a server's heartbeat), then moving.
         let mut ms = 0u32;
         for (n, still) in (0..60).map(|n| (n, (20..40).contains(&n))) {
-            ms += if still { 225 } else { 45 };
+            ms += if still { 225 } else if n == 40 { wake_gap } else { 45 };
             // Still: as the last moving one showed (what the server holds back).
             let turn = 0.1 + if still { 19 } else { n } as f32 * 0.01;
             let mut p = wire(1, 48, 1, &body(turn));
             stamp(&mut p, ms);
-            let at = start + Duration::from_millis(ms.into());
+            let arrival = ms + if n >= 40 { delay } else { 0 };
+            let at = start + Duration::from_millis(arrival.into());
             q.push_back((n, Arc::<[u8]>::from(p), at));
             if q.len() > 12 {
                 q.pop_front();
@@ -470,12 +539,26 @@ mod tests {
             reserves.push(LANES.lock().unwrap_or_else(|e| e.into_inner()).get(&(false, 9413)).unwrap().reserve);
         }
         reset(false, 9413);
+        reserves
+    }
+    #[test]
+    fn the_reserve_a_still_body_grew_goes_when_it_moves() {
+        let reserves = reserve_after_still(45, 0);
         assert!(reserves[19] < 125., "{}", reserves[19]);
         // Room for the heartbeat while still ...
         assert!(reserves[39] >= 245., "{}", reserves[39]);
         // ... and back as it was at the first movement, not ten seconds on.
         assert!(reserves[40] < 125., "{}", reserves[40]);
         assert!(reserves[59] < 125., "{}", reserves[59]);
+        // A movement just before the next heartbeat still follows a quiet gap.
+        for gap in [180, 225] {
+            let wake = reserve_after_still(gap, 0);
+            assert_eq!(wake[40], reserves[40]);
+            assert_eq!(wake[59], reserves[59]);
+        }
+        // A late packet or a real outage still needs room.
+        assert_eq!(reserve_after_still(45, 135)[40], 216.);
+        assert_eq!(reserve_after_still(400, 0)[40], 245.);
         // Only the stamp left out.
         assert!(!unchanged(&wire(1, 48, 1, &body(0.1)), &wire(1, 48, 1, &body(0.2))));
         let mut a = wire(1, 48, 1, &body(0.1));

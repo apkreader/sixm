@@ -32,7 +32,9 @@ use larp_net::{Client, View};
 
 use crate::{pool, puppets};
 
+pub(crate) mod dispatch;
 pub(crate) mod playback;
+pub(crate) mod grapple;
 const MAGIC: [u8; 4] = *b"SXR2";
 const MAX_SHARED: usize = 4095;
 type Local = ([f32; 4], [f32; 4]);
@@ -74,9 +76,23 @@ fn turn(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     [r[0], r[1], r[2], v[3]]
 }
 
+// Conjugation is an inverse only for a unit turn. Otherwise turning a
+// displacement also multiplies its length by the squared norm.
+fn unit(q: [f32; 4]) -> Option<[f32; 4]> {
+    let n = q.iter().map(|x| x*x).sum::<f32>();
+    (0.8..1.2).contains(&n).then(|| {
+        let length = n.sqrt();
+        q.map(|v| v / length)
+    })
+}
+
+fn valid_joint((q, t): &Local) -> bool {
+    unit(*q).is_some() && t[..3].iter().all(|v| v.is_finite())
+}
+
 /// `child` against `parent`: (rotation, place).
 fn local(parent: &Bone, child: &Bone) -> ([f32; 4], [f32; 4]) {
-    let back = conj(parent.q);
+    let Some(back) = unit(parent.q).map(conj) else { return ([0.; 4], [0.; 4]) };
     let d = [child.t[0] - parent.t[0], child.t[1] - parent.t[1], child.t[2] - parent.t[2], child.t[3]];
     (mul(back, child.q), turn(back, d))
 }
@@ -189,7 +205,13 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
     let mut q = vec![None; shared];
     for (i, slot) in q.iter_mut().enumerate() {
         if mask[i / 8] & (1 << (i % 8)) != 0 {
-            *slot = Some(unpack_quat(b.get(cursor..cursor + 6)?));
+            let packed = b.get(cursor..cursor + 6)?;
+            let q = unpack_quat(packed);
+            // The omitted component was the largest. Allow rounding through
+            // the compact pose codec, but reject impossible joint turns.
+            let largest = q[usize::from(packed[0] & 3)];
+            if q.iter().any(|v| v.abs() > largest + 0.01) { return None; }
+            *slot = Some(q);
             cursor += 6;
         } else if i < 4 { return None }
     }
@@ -211,6 +233,9 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
 #[derive(Clone)]
 struct Target {
     weight: f32,
+    // Paired samples can be selected well behind the latest packet.
+    // Keep the display time separate from the source receipt.
+    paired_at: Option<Instant>,
     ped: Guid,
     // Last actual local bone assignment and its source packet. Each
     // continuous actor/body/rig shares one cell, never acquired blocking.
@@ -375,6 +400,12 @@ impl Bones {
         !self.driven(i) && self.animated.get(i).is_some_and(|d| d.load(Ordering::Relaxed))
     }
 
+    fn writable(&self, i: usize, npc: bool) -> bool {
+        // Writing an unknown slot before learned() reads it would count our
+        // own write as proof that an animation owns that bone.
+        if npc || i < 4 { !self.driven(i) } else { self.animated(i) }
+    }
+
     /// Whether enough was seen to tell a driven bone.
     fn known(&self) -> bool {
         self.seen.load(Ordering::Relaxed) >= STEPS_TO_KNOW
@@ -420,6 +451,17 @@ fn is_set(v: [u32; 4]) -> bool {
     v[0] != u32::MAX
 }
 
+fn player_offset(i: usize, game: [f32; 4], remote: [f32; 3]) -> bool {
+    if i < 2 {
+        return remote.iter().map(|v| v*v).sum::<f32>() <= 1.6 * 1.6;
+    }
+    // The local rig supplies the proportions. Allow small translations
+    // (up to 15% or the movement threshold), never replace a rest slot.
+    let len2 = game[..3].iter().map(|x| x*x).sum::<f32>();
+    let delta2 = (0..3).map(|k| (remote[k] - game[k]).powi(2)).sum::<f32>();
+    len2.is_finite() && delta2 <= (0.15 * 0.15 * len2).max(SHIFTED * SHIFTED)
+}
+
 /// Writes `target`'s pose into the pose data of its skeleton.
 ///
 /// # Safety
@@ -439,7 +481,7 @@ unsafe fn write(skeleton: usize, frame: usize, map: usize, target: &Target) {
         if weight <= 0.0 { return }
         let mut assigned = false;
         for i in 0..shared {
-            if target.bones.driven(i) { continue }
+            if !target.bones.writable(i, target.npc) { continue }
             let Some(q) = target.to.rotation(&target.from, i, t, now) else { continue };
             if let Some(slot) = slots(frame, map, i).0 {
                 let q = if weight < 1. {
@@ -453,10 +495,11 @@ unsafe fn write(skeleton: usize, frame: usize, map: usize, target: &Target) {
             }
         }
         for &(i, _) in &target.to.t {
-            if target.bones.driven(i) { continue }
+            if !target.bones.writable(i, target.npc) { continue }
             if let (Some(v), Some(slot)) = (target.to.position(&target.from, i, t), slots(frame, map, i).1) {
+                let game = slot.read_unaligned();
+                if !target.npc && !player_offset(i, game, v) { continue }
                 let v: [f32;3] = if weight < 1. {
-                    let game = slot.read_unaligned();
                     if !game[..3].iter().all(|x|x.is_finite()) { continue }
                     std::array::from_fn(|k|game[k]+(v[k]-game[k])*weight)
                 } else {v};
@@ -646,10 +689,13 @@ fn sample(me: Guid) -> Option<Sample> {
             if shared == 0 { return None }
             let bones = std::slice::from_raw_parts((buffer + 48 * (n + 1)) as *const Bone, n);
             let parents: Vec<Option<usize>> = (0..shared).map(|i| parent(skeleton, shared, i)).collect();
-            let locals = (0..shared).map(|i| match parents[i] {
+            let locals: Vec<_> = (0..shared).map(|i| match parents[i] {
                 Some(p) => local(&bones[p], &bones[i]),
                 None => (bones[i].q, bones[i].t),
             }).collect();
+            // These four turns are mandatory on the wire. An unset
+            // quaternion would otherwise decode as a valid rotation.
+            if !locals.iter().take(4).all(valid_joint) { return None }
             let mut reach = vec![0f32; shared];
             for i in 0..shared {
                 let mut a = parents[i];
@@ -751,7 +797,7 @@ fn select(in_play: &[bool], reach: &[f32], recent: &[f32], roots: usize, cap: us
 /// knelt there).
 fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Vec<u8> {
     let shared = m.previous.len();
-    let worth = |i: usize| worth.get(i).copied().unwrap_or(true);
+    let worth = |i: usize| worth.get(i).copied().unwrap_or(true) && valid_joint(&m.previous[i]);
     let shifted: Vec<bool> = m.shifted.iter().enumerate().map(|(i, &s)| s && worth(i)).collect();
     let placed = select(&shifted, &m.reach, &m.translation, 2, 6);
     let mask = shared.div_ceil(8);
@@ -761,7 +807,7 @@ fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Ve
     let mut body = vec![0u8; mask];
     for i in turns {
         body[i / 8] |= 1 << (i % 8);
-        body.extend_from_slice(&pack_quat(m.previous[i].0));
+        body.extend_from_slice(&pack_quat(unit(m.previous[i].0).unwrap_or(m.previous[i].0)));
     }
     body.push(placed.len() as u8);
     for i in placed {
@@ -775,10 +821,30 @@ fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Ve
 
 #[derive(Default)]
 struct Sending {
+    grapple: grapple::Sending,
     last: Option<Instant>,
+    idle: Option<(Guid, larp_mod_api::Vector3, Instant, Vec<u8>)>,
     seq: u32,
     rigs: HashMap<u32, Motion>,
     bytes: Option<usize>,
+}
+
+impl Sending {
+    fn repeat(&mut self, me: Guid, here: larp_mod_api::Vector3, at: Instant, idle: bool, packet: &[u8]) -> bool {
+        // Consume the prior sample even on a match. Only one repeat may
+        // be skipped, and small movements still add up on the next send.
+        let last = self.idle.take();
+        if !idle { return false }
+        if let Some((ped, pos, sent, previous)) = last
+            && me == ped && here.distance(pos) <= 0.02
+            && at.saturating_duration_since(sent) <= Duration::from_millis(60)
+            && playback::unchanged(&previous, packet)
+        {
+            return true;
+        }
+        self.idle = Some((me, here, at, packet.to_vec()));
+        false
+    }
 }
 
 static SENDING: std::sync::LazyLock<std::sync::Mutex<Sending>> =
@@ -789,7 +855,7 @@ static SENDING: std::sync::LazyLock<std::sync::Mutex<Sending>> =
 const NPC_POSE_BYTES: usize = 400;
 const NPC_EVERY_MS: u128 = 100;
 const NPC_AUDIENCE_M: f32 = 60.0;
-/// The most NPC poses in one round (the nearest to someone first).
+/// The most NPC poses in one round, including any officer at the player.
 const NPC_PER_ROUND: usize = 10;
 
 #[derive(Default)]
@@ -816,7 +882,7 @@ static NPC_SENDING: std::sync::LazyLock<std::sync::Mutex<NpcSending>> =
 /// The poses of the NPCs we run that another player is near enough to see,
 /// for their clones there (`larp_net` object poses: the server passes on
 /// only the owner's, to those near the NPC).
-fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize, Arc<Bones>>) {
+fn send_npcs(m: &Mod, client: &Client, view: &View, here: Option<larp_mod_api::Vector3>, learning: &mut HashMap<usize, Arc<Bones>>) {
     let mut s = NPC_SENDING.lock().unwrap_or_else(|e| e.into_inner());
     if s.last.is_some_and(|at| at.elapsed().as_millis() < NPC_EVERY_MS) {
         return;
@@ -831,24 +897,32 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
     if others.is_empty() {
         return;
     }
-    let mut near: Vec<(f32, u32, Guid)> = running.into_iter().filter_map(|(id, g)| {
+    let mut near: Vec<_> = running.into_iter().filter_map(|(id, g)| {
         let c = larp_mod_api::game::coords(m, g)?;
         let d = others.iter().map(|p| (p[0] - c.x).hypot(p[1] - c.y)).fold(f32::INFINITY, f32::min);
-        (d < NPC_AUDIENCE_M).then_some((d, id, g))
+        (d < NPC_AUDIENCE_M).then(|| dispatch::Candidate {
+            id, ped: g, audience: d, here: here.map_or(f32::INFINITY, |h| h.distance(c)),
+        })
     }).collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut round = dispatch::Round::order(view.mod_bits, &mut near, |id, g| {
+        // Only a previously admitted driver retains priority on foot.
+        // An ordinary worker sharing the same uniform stays in the normal queue.
+        view.objects.get(&id).is_some_and(|o| Some(o.owner) == view.id && larp_net::world::responder_model(o.model))
+            && crate::npcs::dispatch_on_foot(id, g)
+    });
     s.last_round = (s.last_round.0, near.len(), "");
     let now = Instant::now();
-    s.resting.retain(|_, until| *until > now);
-    let near: Vec<_> = near.into_iter().filter(|(_, id, _)| !s.resting.contains_key(id)).collect();
-    for (_, id, g) in near.into_iter().take(NPC_PER_ROUND) {
+    s.resting.retain(|&id, failed| round.resting(id, now.saturating_duration_since(*failed)));
+    near.retain(|n| !s.resting.contains_key(&n.id));
+    for dispatch::Candidate { id, ped: g, .. } in near.into_iter().take(NPC_PER_ROUND) {
         let Some(model) = crate::world::model_of(m, g) else { s.no_model += 1; continue };
+        if round.officer(id) && view.objects.get(&id).is_none_or(|o| o.model != model) { continue; }
         let Some((print, locals, _, reach)) = sample(g) else {
             s.no_sample += 1;
             // SAFETY: a live ped's skeleton, under the native lock.
             let why = pool::with_skeleton(g, |sk| unsafe { shape(sk) }.map(|(b, sh, n)| (b != 0, sh, n)));
             s.last_refusal = Some(format!("{why:?}"));
-            s.resting.insert(id, now + Duration::from_secs(1));
+            s.resting.insert(id, now);
             continue
         };
         let entry = s.rigs.entry(id).or_insert_with(|| (print, Motion::default(), 0));
@@ -858,7 +932,8 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
         entry.1.observe(locals, &reach);
         let bones = bones_of(print, entry.1.previous.len());
         if let Some(skeleton) = pool::with_skeleton(g, |s| s) { learning.insert(skeleton, bones.clone()); }
-        let mut packet = encode(model, print, &entry.1, &bones.worth_sending(), NPC_POSE_BYTES);
+        let mut packet = encode(model, print, &entry.1, &bones.worth_sending(), round.limit(id));
+        if !round.spend(packet.len()) { continue; }
         playback::stamp(&mut packet,crate::net::sample_clock());
         entry.2 = crate::net::rising_seq(entry.2);
         client.send_object_pose(id, entry.2, packet);
@@ -866,21 +941,37 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
     }
 }
 
+fn player_body(view: &View, id: u32, at: Instant) -> Option<Guid> {
+    if view.states.get(&id).is_some_and(|(s, _)| s.flags & larp_net::flags::DEAD != 0) {
+        return None;
+    }
+    puppets::pose_body(id, at)
+}
+
 /// Every tick while connected: our pose out, others' onto their puppets.
-pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
+pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View, idle: bool) {
     crate::anim::tidy(m);
     if OFF.load(Ordering::Acquire) {
         if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
     }
+    let alive = !crate::combat::dead();
+    if alive && view.mod_bits & larp_net::world::GRAPPLE != 0 {
+        crate::combat::guard_grab(m, me);
+    }
     let mut learning = LEARNING.read().ok().and_then(|l| l.clone()).unwrap_or_default();
+    let here = larp_mod_api::game::coords(m, me);
     {
         let mut s = SENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let here = larp_mod_api::game::coords(m, me);
         let watched = here.is_some_and(|h| view.states.iter().any(|(id, (st, at))| Some(*id) != view.id
             && at.elapsed().as_secs() < 3 && (st.pos[0] - h.x).hypot(st.pos[1] - h.y) < AUDIENCE_M));
         let sampled=Instant::now();
-        if watched && s.last.is_none_or(|at| at.elapsed().as_millis() >= EVERY_MS)
+        if !idle || !watched || !alive { s.idle = None; }
+        // Each client simulates the fall on death. Keep relaying nearby NPCs.
+        if !alive {
+            s.grapple = Default::default();
+        } else if watched && let Some(here) = here
+            && s.last.is_none_or(|at| at.elapsed().as_millis() >= EVERY_MS)
             && let Some(model) = crate::world::model_of(m, me)
             && let Some((print, locals, _, reach)) = crate::low_fps::span("pose_sample", || sample(me))
         {
@@ -895,14 +986,20 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
             if !clips.is_empty() {
                 packet.extend(crate::anim::encode(&clips));
             }
-            s.bytes = Some(packet.len());
             s.last = Some(Instant::now());
-            s.seq = crate::net::rising_seq(s.seq);
-            client.send_pose(s.seq, packet);
-            crate::combat::fall::pose_sent(client,me,s.seq,sampled);
+            let quiet = idle && clips.is_empty() && view.held.active(sampled).is_none()
+                && !crate::combat::fall::needs_pose() && s.grapple.idle(me);
+            if !s.repeat(me, here, sampled, quiet, &packet) {
+                s.bytes = Some(packet.len());
+                s.seq = crate::net::rising_seq(s.seq);
+                client.send_pose(s.seq, packet);
+                let seq = s.seq;
+                s.grapple.send(m, me, client, view, seq);
+                crate::combat::fall::pose_sent(client,me,seq,sampled);
+            }
         }
     }
-    send_npcs(m, client, view, &mut learning);
+    send_npcs(m, client, view, here, &mut learning);
     // Skeletons no longer sent drop out with the rest, now and then.
     if learning.len() > 64 { learning.clear() }
     let sending = !learning.is_empty();
@@ -913,18 +1010,17 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     let players = view.poses.iter().map(|(id, p)| (*id, p, false));
     let npcs = view.object_poses.iter().map(|(id, p)| (*id, p, true));
     for (id, (seq, bytes, at), npc) in players.chain(npcs) {
-        if at.elapsed().as_millis() > STALE_MS {
+        if at.elapsed().as_millis() > STALE_MS
+            || (npc && dispatch::officer(view, id, Instant::now()) == dispatch::Officer::Local)
+        {
             continue;
         }
         let ped = if npc {
             puppets::clone_of(id)
         } else {
-            view.players.contains_key(&id).then(|| puppets::pose_body(id, *at)).flatten()
+            view.players.contains_key(&id).then(|| player_body(view, id, *at)).flatten()
         };
         let Some(ped) = ped else { continue };
-        // The game plays the hit we gave it; its player's bones come after.
-        let handback = if npc { 1. } else { puppets::hit_weight(id) };
-        let reacting = handback == 0.;
         let Some(skeleton) = pool::with_skeleton(ped, |s| s) else { continue };
         let now = Instant::now();
         let Some((model, shared, print, body)) = unwire(bytes) else { continue };
@@ -936,9 +1032,6 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         };
         let rig = (model, shared, print);
         let compatible = same_rig(m, ped, model, shared, print);
-        if !reacting && let Some(allowed) = player_clips(npc, compatible, &clips) {
-            crate::low_fps::span("anim_drive", || crate::anim::drive(m, id, ped, allowed, *at));
-        }
         if !compatible { continue }
         let before = old.get(&skeleton).filter(|b| b.ped == ped && b.player == id && b.npc == npc && b.rig == rig && now.saturating_duration_since(b.at).as_millis() <= STALE_MS);
         if decoded.is_none() && unpack(body,shared).is_none() { continue }
@@ -946,11 +1039,14 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         let before=before.filter(|b| playback::allowed(npc,id,b.at) && view.pose_windows.get(&(npc,id))
             .is_none_or(|q|q.iter().any(|p|p.2==b.at)));
         let mut target = if let Some((from,to,started,gap,source,weight))=playback::pair(view,npc,id,now,rig) {
-            Target { ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player:id,npc,rig,seq:*seq,from,to,at:source,started,gap,weight,bones:bones_of(print,shared) }
+            Target { paired_at: None, ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player:id,npc,rig,seq:*seq,from,to,at:source,started,gap,weight,bones:bones_of(print,shared) }
         } else {
-            let before=before.filter(|b| playback::read(bytes).is_none() || b.at==*at);
+            let clocked = playback::read(bytes).is_some();
+            let weight = playback::fallback_weight(npc, clocked, now.saturating_duration_since(*at));
+            if weight <= 0. { continue; }
+            let before=before.filter(|b| !clocked || b.at==*at);
             match before {
-            Some(b) if b.seq == *seq => Target { weight: 1., ..b.clone() },
+            Some(b) if b.seq == *seq => Target { weight, ..b.clone() },
             _ => {
                 let Some(to) = decoded.or_else(|| unpack(body, shared)) else { continue };
                 let to = Arc::new(match before {
@@ -959,10 +1055,18 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
                 });
                 let from = before.map_or_else(|| to.clone(), |b| b.displayed(now));
                 let gap = before.map_or(0.05, |b| at.saturating_duration_since(b.at).as_secs_f32().clamp(0.02, 0.15));
-                Target { weight: 1., ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
+                Target { paired_at: None, weight, ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
             }
         }};
-        if !npc && target.bones.known() && playback::usable(id,*at) { usable.push((id,ped,*at)); }
+        // A faded sample must not restart its clip or claim a later swing.
+        if target.weight <= 0. || !playback::allowed(npc,id,*at) { continue; }
+        // The pose clock can be behind the newest packet during a hit.
+        let handback = if npc { 1. } else { puppets::hit_weight(id, target.at) };
+        let reacting = handback == 0.;
+        if !reacting && let Some(allowed) = player_clips(npc, compatible, &clips) {
+            crate::low_fps::span("anim_drive", || crate::anim::drive(m, id, ped, allowed, *at));
+        }
+        if !npc && target.bones.known() { usable.push((id,ped,*at)); }
         // target.seq can refer to the newest packet, ahead of the playback
         // cursor. Match the actual selected source time back to its sequence.
         if !npc && reacting && target.weight>0. && target.bones.known()
@@ -974,6 +1078,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         target.weight = target.weight.min(handback);
         new.insert(skeleton, target);
     }
+    if alive { grapple::show(m, me, view, &old, &mut new); }
     if (sending || !new.is_empty() || !usable.is_empty()) && !hook() {
         if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
@@ -992,7 +1097,7 @@ pub(crate) fn fitting(m: &Mod, view: &View, id: u32, ped: Guid) -> bool {
     let Some((_,bytes,at)) = view.poses.get(&id) else { return false };
     if OFF.load(Ordering::Acquire) || !HOOKED.load(Ordering::Acquire)
         || !playback::usable(id,*at) || at.elapsed().as_millis() > STALE_MS
-        || puppets::pose_body(id,*at) != Some(ped) { return false }
+        || player_body(view,id,*at) != Some(ped) { return false }
     let Some((model,n,print,b)) = unwire(bytes) else { return false };
     same_rig(m,ped,model,n,print) && bones_of(print,n).known() && (clip_pose(b,n).is_some() || unpack(b,n).is_some())
 }
@@ -1022,12 +1127,34 @@ pub fn posed(id: u32, ped: Guid, after: Option<Instant>) -> bool {
 
 // A busy cache is not evidence that physics should start a second fall.
 pub fn assignment(id: u32, ped: Guid, after: Option<Instant>) -> Option<bool> {
-    let t = TARGETS.try_read().ok()?;
-    let Some(targets) = t.as_ref() else { return Some(false) };
-    let Some(x) = targets.values().find(|x| !x.npc && x.ped == ped && x.player == id)
-        else { return Some(false) };
-    let stamp = *x.applied.try_lock().ok()?;
+    let stamp = assignment_stamp(false, id, ped)?;
     Some(fresh_assignment(Instant::now(), stamp, after))
+}
+
+/// NPC playback can deliberately trail the source by more than one sample.
+pub(crate) fn npc_assigned(id: u32, ped: Guid) -> bool {
+    assignment_stamp(true, id, ped).flatten().is_some_and(|(assigned, source)| {
+        assigned.elapsed() <= Duration::from_millis(150) && source.elapsed().as_millis() <= STALE_MS
+    })
+}
+
+/// Only let paired playback replace walking while both rigs are being written.
+pub(crate) fn paired(player: u32, body: Guid, npc: u32, officer: Guid) -> bool {
+    [(false, player, body), (true, npc, officer)].into_iter().all(|(npc, id, ped)| {
+        assignment_stamp(npc, id, ped).flatten().is_some_and(|(assigned, source)| {
+            assigned.elapsed() <= Duration::from_millis(150) && source.elapsed() <= Duration::from_millis(350)
+        })
+    })
+}
+
+// The outer None means busy, the inner None means no assignment.
+fn assignment_stamp(npc: bool, id: u32, ped: Guid) -> Option<Option<(Instant, Instant)>> {
+    let t = TARGETS.try_read().ok()?;
+    let Some(targets) = t.as_ref() else { return Some(None) };
+    let Some(x) = targets.values().find(|x| x.npc == npc && x.ped == ped && x.player == id)
+        else { return Some(None) };
+    let stamp = *x.applied.try_lock().ok()?;
+    Some(stamp)
 }
 
 #[test]
@@ -1142,6 +1269,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_repeats_keep_breathing_and_never_delay_the_next_action() {
+        let mut s = Sending::default();
+        let here = larp_mod_api::Vector3::new(0., 0., 0.);
+        let start = Instant::now();
+        let mut send = |ms, dz, idle, x| {
+            let mut m = Motion::default();
+            m.observe(vec![(ID, [0., 0., dz, 0.]); 48], &[0.; 48]);
+            let mut packet = encode(1, 2, &m, &[], larp_net::MAX_POSE);
+            playback::stamp(&mut packet, ms);
+            let at = start + Duration::from_millis(u64::from(ms));
+            let pos = larp_mod_api::Vector3::new(x, here.y, here.z);
+            !s.repeat(Guid::NONE, pos, at, idle, &packet)
+        };
+        assert!(send(0, 0., true, 0.));
+        assert!(!send(45, 0., true, 0.));
+        assert!(send(90, 0., true, 0.));
+        assert!(send(135, 0.004, true, 0.));
+        assert!(!send(180, 0.005, true, 0.));
+        assert!(send(225, 0.006, true, 0.));
+        assert!(send(270, 0.006, false, 0.));
+        assert!(send(315, 0.006, true, 0.));
+        assert!(send(360, 0.006, true, 0.1));
+        assert!(send(510, 0.006, true, 0.1));
+    }
+
+    #[test]
+    fn a_remote_joint_cannot_collapse_or_invert_the_local_body() {
+        let native = [0., 0., 0.20, 0.];
+        for z in [0., 0.08, -0.20, 0.35] {
+            assert!(!player_offset(7, native, [0., 0., z]));
+        }
+        assert!(!player_offset(7, [f32::from_bits(u32::MAX); 4], [0., 0., 0.2]));
+        assert!(player_offset(7, native, [0.002, 0., 0.205]));
+        // The base still needs to move freely when kneeling.
+        assert!(player_offset(1, native, [0., 0.1, -0.4]));
+        assert!(!player_offset(0, native, [0., 0., 20.]));
+    }
+
+    #[test]
+    fn learning_cannot_turn_an_unclassified_joint_into_an_animation() {
+        let b = Bones::new(8);
+        b.seen.store(STEPS_TO_KNOW, Ordering::Relaxed);
+        assert!(!b.writable(7, false));
+        b.animated[7].store(true, Ordering::Relaxed);
+        assert!(b.writable(7, false));
+        b.driven[7].store(true, Ordering::Relaxed);
+        assert!(!b.writable(7, false));
+        assert!(!b.writable(7, true));
+    }
+
+    #[test]
+    fn source_turns_cannot_scale_a_joint_or_encode_unset_values() {
+        let parent = Bone { q: [0., 0., 0., 0.95], t: [0.; 4], s: [1.; 4] };
+        let child = Bone { q: ID, t: [0., 0., 0.2, 0.], ..parent };
+        let (q, t) = local(&parent, &child);
+        assert!((t[2] - 0.2).abs() < 1e-6);
+        assert_eq!(q, ID);
+        let mut frame = vec![(ID, [0.; 4]); 8];
+        frame[6].0 = [0.; 4];
+        frame[7].1[1] = f32::NAN;
+        let mut m = Motion::default();
+        m.observe(frame, &[1.; 8]);
+        m.shifted.fill(true);
+        let packet = encode(1, 2, &m, &[], larp_net::MAX_POSE);
+        let p = unpack(&packet[HEADER..], 8).unwrap();
+        assert!(p.q[6].is_none() && p.q[7].is_none());
+        assert!(p.t.iter().all(|&(i, _)| i < 6));
+    }
+
+    #[test]
     fn only_matching_players_can_drive_or_end_clips() {
         let clips = [1, 2];
         assert_eq!(player_clips(false, true, &clips), Some(&clips[..]));
@@ -1186,6 +1383,16 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_rotation_cannot_distort_the_rest_of_a_limb() {
+        let mut m = Motion::default();
+        m.observe(vec![(ID, [0.; 4]); 8], &[0.; 8]);
+        let mut packet = encode(99, 123, &m, &[], larp_net::MAX_POSE);
+        // All three components at their limit cannot be a unit rotation.
+        packet[HEADER+1..HEADER+7].fill(0);
+        assert!(unpack(&packet[HEADER..], 8).is_none());
+    }
+
+    #[test]
     fn rotations_survive_the_wire() {
         for q in [[0.0, 0.0, 0.0, 1.0], [0.5, -0.5, 0.5, -0.5], [0.8, 0.1, -0.55, 0.2]] {
             let l = q.iter().map(|v: &f32| v * v).sum::<f32>().sqrt();
@@ -1202,7 +1409,7 @@ mod tests {
     fn early_pose_arrival_blends_from_the_displayed_frame() {
         let now = Instant::now();
         let pose = |x| Arc::new(Pose { q: vec![Some(ID); 4], t: vec![(0, [x, 0., 0.])], age: Vec::new() });
-        let mut target = Target { weight: 1., ped: Guid::NONE, applied: Default::default(), player: 4, npc: false, rig: (1, 4, 2), seq: 2, started: now, at: now, from: pose(0.), to: pose(1.), gap: 0.1, bones: Arc::new(Bones::new(4)) };
+        let mut target = Target { paired_at: None, weight: 1., ped: Guid::NONE, applied: Default::default(), player: 4, npc: false, rig: (1, 4, 2), seq: 2, started: now, at: now, from: pose(0.), to: pose(1.), gap: 0.1, bones: Arc::new(Bones::new(4)) };
         let mid = now + std::time::Duration::from_millis(25);
         target.from = target.displayed(mid);
         target.to = pose(2.);
@@ -1272,7 +1479,7 @@ mod tests {
         let half_turn = [0., 0., 1., 0.];
         let from = Arc::new(Pose { q: vec![Some(ID), Some(ID), None], t: vec![(0,[0.;3]), (1,[1.;3])], age: Vec::new() });
         let to = Arc::new(Pose { q: vec![Some(half_turn), None, Some(ID)], t: vec![(0,[1.;3]), (2,[2.;3])], age: Vec::new() });
-        let target = Target { weight: 1., ped: Guid::NONE, applied: Default::default(), player: 1, npc: false, rig: (1,3,2), started: now, at: now, gap: 0.1, seq: 3, from, to, bones: Arc::new(Bones::new(3)) };
+        let target = Target { paired_at: None, weight: 1., ped: Guid::NONE, applied: Default::default(), player: 1, npc: false, rig: (1,3,2), started: now, at: now, gap: 0.1, seq: 3, from, to, bones: Arc::new(Bones::new(3)) };
         let start = target.displayed(now);
         assert_eq!(start.q, vec![Some(ID), None, Some(ID)]);
         assert_eq!(start.t, vec![(0,[0.;3]), (2,[2.;3])]);

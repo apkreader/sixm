@@ -135,6 +135,7 @@ pub struct View {
     /// Shared car, other occupant, stars, receipt time. Expires on the client.
     pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub shove_poses: HashMap<u32,(u32,u32)>,
+    pub held: crate::grapple::Held,
     pub map_snapshot:crate::world::Mirror,
     pub id: Option<u32>,
     /// Everyone else, by id.
@@ -179,6 +180,10 @@ pub struct View {
     pub weather_origin: Option<Instant>,
     /// The shared objects, by id.
     pub objects: BTreeMap<u32, NetObject>,
+    /// Officer to parked car, only on the game asked to take both.
+    pub patrol_returns: BTreeMap<u32, u32>,
+    /// Original dispatch driver to parked vehicle. This does not grant control.
+    pub parked_patrols: BTreeMap<u32, u32>,
     /// Each object's latest state from its owner, and when it came.
     pub object_states: HashMap<u32, (PlayerState, Instant)>,
     /// Each shared ped's latest body pose: its count, its bytes, when it came.
@@ -203,6 +208,9 @@ pub struct View {
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
     pub population_followers: u32,
+    /// The local street population source, or no override of the wide group.
+    pub population_source: Option<u32>,
+    pub population_adjacent: Vec<u32>,
 }
 
 impl View {
@@ -244,6 +252,7 @@ impl View {
         self.history.remove(&id);
         self.poses.remove(&id);
         self.shove_poses.remove(&id);
+        self.held.forget(id);
         self.pose_windows.remove(&(false,id));
         self.player_radios.remove(&id);
         self.looks.remove(&id);
@@ -324,16 +333,70 @@ impl View {
         }
     }
 
+    fn patrol_models(&self, driver: u64, vehicle: u64) -> bool {
+        crate::world::dispatch_model(driver) || (self.mod_bits & crate::world::EMERGENCY_VEHICLES != 0
+            && crate::world::rescue_driver(driver, vehicle))
+    }
+
+    // The car grant arrives first. The next grant must give us the driver
+    // from that same source, and moving either object again ends the link.
+    fn patrol_return(&mut self, officer: u32, car: u32) {
+        let Some(driver) = self.objects.get(&officer) else { return };
+        let Some(vehicle) = self.objects.get(&car) else { return };
+        if self.mod_bits & crate::world::PATROL_RETURN != 0
+            && driver.kind == ObjectKind::Ped && driver.owner_epoch == 0
+            && self.patrol_models(driver.model, vehicle.model) && Some(driver.owner) != self.id
+            && vehicle.kind == ObjectKind::Vehicle && vehicle.owner_epoch == 1
+            && Some(vehicle.owner) == self.id && vehicle.tag & crate::PARKED_TAG != 0
+            && vehicle.parked_source.is_some_and(|(source, _)| source == driver.owner)
+            && !self.patrol_returns.values().any(|id| *id == car)
+        {
+            self.patrol_returns.entry(officer).or_insert(car);
+        }
+    }
+
+    fn patrol_parked(&mut self, officer: u32, car: u32) {
+        let Some(driver) = self.objects.get(&officer) else { return };
+        let Some(vehicle) = self.objects.get(&car) else { return };
+        if self.mod_bits & crate::world::EMERGENCY_VEHICLES != 0
+            && driver.kind == ObjectKind::Ped && driver.owner_epoch == 0
+            && self.patrol_models(driver.model, vehicle.model) && Some(driver.owner) != self.id
+            && vehicle.kind == ObjectKind::Vehicle && vehicle.owner_epoch == 0
+            && vehicle.owner == driver.owner && vehicle.tag & crate::PARKED_TAG != 0
+            && vehicle.parked_source.is_some_and(|(source, _)| source == driver.owner)
+            && vehicle.street.is_none() && !vehicle.auto_place && vehicle.model != 0
+            && !self.parked_patrols.values().any(|id| *id == car)
+        {
+            self.parked_patrols.insert(officer, car);
+        }
+    }
+
+    fn forget_parked_patrol(&mut self, id: u32) {
+        self.parked_patrols.retain(|&ped, car| ped != id && *car != id);
+    }
+
+    fn forget_patrol(&mut self, id: u32) {
+        self.forget_parked_patrol(id);
+        self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+    }
+
     /// An object update: a new owner has its own pose sequence, and a new
     /// ownership period its own radio sequence.
     fn heard_object_owner(&mut self, id: u32, owner: u32, epoch: u32) {
+        if Some(owner) != self.id || epoch != 1 {
+            self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+        }
         let Some(o) = self.objects.get(&id) else { return };
         if (o.owner,o.owner_epoch) != (owner,epoch) {
             self.object_poses.remove(&id);
             self.pose_windows.remove(&(true,id));
-        }
-        if (o.owner, o.owner_epoch) != (owner, epoch) {
+            // An NPC's new owner samples a different game clock. Keep the
+            // last state for the health check, but never mix their paths.
+            if o.kind == ObjectKind::Ped {
+                self.object_history.remove(&id);
+            }
             self.object_radios.remove(&id);
+            self.forget_parked_patrol(id);
         }
     }
 
@@ -409,6 +472,7 @@ enum Cmd {
     Ping(u32),
     State(PlayerState),
     Pose(u32, Vec<u8>),
+    Grapple(crate::grapple::Frame),
     ObjectPose(u32, u32, Vec<u8>),
     ThingAt(crate::proto::ThingMotion),
     Radio(EntityRef, u32, VehicleRadio),
@@ -541,16 +605,31 @@ impl Client {
         Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None, false, false, 0), Ways::usual(), None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn connect_without_patrol_parked(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::EMERGENCY_VEHICLES), Ways::usual(), None)
+    }
+
     /// A game from before scripts could set a car's looks: it does not offer [`crate::world::CAR_LOOKS`].
     #[cfg(test)]
     pub(crate) fn connect_without_car_looks(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
         Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::CAR_LOOKS), Ways::usual(), None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn connect_without_grapple(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::GRAPPLE), Ways::usual(), None)
+    }
+
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
         Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::COMPACT_VOICE), Ways::usual(), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_local_population(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::LOCAL_POPULATION), Ways::usual(), None)
     }
 
     /// A bot always asks for held items; the server decides. It plays no voice and no radio.
@@ -669,6 +748,10 @@ impl Client {
     /// Our ped's body pose, counted by `seq`.
     pub fn send_pose(&self, seq: u32, pose: Vec<u8>) {
         let _ = self.cmd.send(Cmd::Pose(seq, pose));
+    }
+
+    pub fn send_grapple(&self, frame: crate::grapple::Frame) {
+        let _ = self.cmd.send(Cmd::Grapple(frame));
     }
 
     /// Where a thing we let go of is now, while it moves.
@@ -1050,6 +1133,7 @@ async fn run(
     let _ = events.send(Event::Connected { id, players: players.len() });
 
     let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
+    let grapple = lock(&view).mod_bits & crate::world::GRAPPLE != 0;
     let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
@@ -1098,6 +1182,11 @@ async fn run(
                 }
                 Some(Cmd::Pose(seq, pose)) => {
                     out.send(Kind::Pose(Thing::Player(0)), crate::proto::encode_pose(0, seq, &pose).into());
+                }
+                Some(Cmd::Grapple(frame)) => {
+                    if grapple && frame.actor == id && let Some(bytes) = frame.encode() {
+                        let _ = conn.send_datagram(bytes.into());
+                    }
                 }
                 Some(Cmd::ObjectPose(id, seq, pose)) => {
                     out.send(Kind::Pose(Thing::Object(id)), crate::proto::encode_object_pose(id, seq, &pose).into());
@@ -1149,6 +1238,11 @@ async fn run(
                 }
                 Some(ServerMsg::Left { id }) => {
                     let mut v = lock(&view);
+                    if v.population_source == Some(id) {
+                        v.population_source = None;
+                        v.population_adjacent.clear();
+                    }
+                    v.population_adjacent.retain(|other| *other != id);
                     v.remember_departure(id);
                     v.clear_peer_samples(id);
                     drop(v);
@@ -1213,6 +1307,8 @@ async fn run(
                 Some(ServerMsg::Died { id, killer, weapon }) => { let _ = events.send(Event::Died { id, killer, weapon }); }
                 Some(ServerMsg::Respawned { id }) => { let _ = events.send(Event::Respawned(id)); }
                 Some(ServerMsg::StreetDenied{request}) => {lock(&view).street_denied=Some(request);}
+                Some(ServerMsg::PatrolReturn { officer, car }) => lock(&view).patrol_return(officer, car),
+                Some(ServerMsg::PatrolParked { officer, car }) => lock(&view).patrol_parked(officer, car),
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
@@ -1228,6 +1324,7 @@ async fn run(
                 }
                 Some(ServerMsg::Removed { object }) => {
                     let mut v = lock(&view);
+                    v.forget_patrol(object);
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
                     v.object_poses.remove(&object);
@@ -1239,9 +1336,16 @@ async fn run(
                     drop(v);
                     let _ = events.send(Event::Removed(object));
                 }
-                Some(ServerMsg::Population { leader, followers }) => {
+                Some(ServerMsg::Population { leader, followers, source, adjacent }) => {
                     let mut v = lock(&view);
                     (v.population_leader, v.population_followers) = (leader, followers);
+                    v.population_source = source.filter(|&owner| {
+                        v.mod_bits & crate::world::LOCAL_POPULATION != 0
+                            && (v.id == Some(owner) || v.players.contains_key(&owner))
+                    });
+                    v.population_adjacent = if v.population_source.is_some() {
+                        adjacent.into_iter().filter(|id| v.players.contains_key(id)).collect()
+                    } else { Vec::new() };
                 }
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
@@ -1254,6 +1358,14 @@ async fn run(
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);
+                    }
+                }
+                Ok(bytes) if grapple && bytes.first() == Some(&crate::grapple::TAG) => {
+                    if let Some(frame) = crate::grapple::Frame::decode(&bytes) && frame.target == id {
+                        let mut v = lock(&view);
+                        if v.players.contains_key(&frame.actor) {
+                            v.held.receive(frame, Instant::now());
+                        }
                     }
                 }
                 Ok(bytes) if compact_poses && bytes.first() == Some(&crate::compact_pose::TAG) => {
@@ -1396,6 +1508,59 @@ mod order_tests {
         v.object_history.remove(&id);
         v.heard_motion(id, high, true);
         assert!(v.object_states.is_empty() && v.object_history.is_empty());
+    }
+
+    #[test]
+    fn parked_patrol_requires_both_original_grants_and_ends_on_either_change() {
+        let mut v = View::default();
+        v.id = Some(3);
+        v.mod_bits = crate::world::offer().unwrap();
+        let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
+            pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
+            owner_epoch: 0, looks: None };
+        let car = NetObject { id: 8, kind: ObjectKind::Vehicle, model: 77, tag: crate::PARKED_TAG | 1,
+            parked_source: Some((2, 1)), ..officer.clone() };
+        v.objects.insert(7, officer);
+        v.patrol_parked(7, 8);
+        assert!(v.parked_patrols.is_empty());
+        for invalid in [
+            NetObject { owner: 1, ..car.clone() },
+            NetObject { owner_epoch: 1, ..car.clone() },
+            NetObject { tag: 1, ..car.clone() },
+            NetObject { parked_source: Some((1, 1)), ..car.clone() },
+        ] {
+            v.objects.insert(8, invalid);
+            v.patrol_parked(7, 8);
+            assert!(v.parked_patrols.is_empty());
+        }
+        v.objects.insert(8, car);
+        for id in [7, 8] {
+            v.patrol_parked(7, 8);
+            v.heard_object_owner(id, 2, 0);
+            assert_eq!(v.parked_patrols.get(&7), Some(&8), "looks updates keep the link");
+            v.heard_object_owner(id, 4, 1);
+            assert!(v.parked_patrols.is_empty());
+            v.patrol_parked(7, 8);
+            v.forget_patrol(id);
+            assert!(v.parked_patrols.is_empty());
+        }
+    }
+
+    #[test]
+    fn ped_handover_keeps_the_last_health_but_starts_a_new_motion_clock() {
+        let mut v = View::default();
+        let id = 9;
+        let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Ped, model: 3, pos: [0.; 3], heading: 0.,
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        v.objects.insert(id, object);
+        v.heard_motion(id, PlayerState { seq: 10, time: 60000, health: 80, ..Default::default() }, true);
+        v.heard_object_owner(id, 2, 0);
+        assert_eq!(v.object_history[&id].len(), 1);
+        v.heard_object_owner(id, 3, 1);
+        assert_eq!(v.object_states[&id].0.health, 80);
+        v.heard_motion(id, PlayerState { seq: 11, time: 50, ..Default::default() }, true);
+        assert_eq!(v.object_history[&id].len(), 1);
+        assert_eq!(v.object_history[&id][0].0.time, 50);
     }
 
     #[test]

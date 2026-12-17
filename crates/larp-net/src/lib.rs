@@ -22,6 +22,7 @@ mod idle;
 mod pose_change;
 pub mod fluxer;
 pub mod group_slots;
+pub mod grapple;
 pub mod host_release;
 pub mod identity;
 mod keyfile;
@@ -1346,6 +1347,35 @@ mod tests {
         (rt, server, addr)
     }
 
+    #[test]
+    fn grapple_reaches_only_the_held_player_and_ends_on_release() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a,b) = (join("actor"),join("held"));
+        let old = Client::connect_without_grapple(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let (actor,target,legacy) = (id_of(&a), id_of(&b), id_of(&old));
+        assert_eq!(old.view().mod_bits & world::GRAPPLE, 0);
+        for c in [&a,&b,&old] {
+            c.send_state(PlayerState { seq:1, health:100, ..Default::default() });
+        }
+        for c in [&a,&b,&old] { assert_eq!(wait_for(c,|v| v.states.len()==2).states.len(),2); }
+        let frame = grapple::Frame {actor,target,seq:1,offset:[0.,0.6],turn:0.,pose:vec![7;128].into()};
+        a.melee(Some(target));
+        until(|| b.events().iter().any(|e| matches!(e,Event::Melee { from, target: Some(to) } if *from == actor && *to == target)));
+        a.send_grapple(frame.clone());
+        let got = wait_for(&b,|v| v.held.active(Instant::now()).is_some());
+        assert_eq!(got.held.active(Instant::now()).map(|p|p.0),Some(&frame));
+        a.send_grapple(grapple::Frame {seq:2, pose:Arc::from([]), ..frame.clone()});
+        until(|| b.view().held.active(Instant::now()).is_none());
+        a.melee(Some(legacy));
+        a.send_grapple(grapple::Frame {target:legacy,seq:3,..frame.clone()});
+        old.melee(Some(actor));
+        old.send_grapple(grapple::Frame {actor:legacy,target:actor,seq:4,..frame});
+        until(|| a.events().iter().any(|e| matches!(e, Event::Melee { from,.. } if *from == legacy)));
+        assert!(old.view().held.active(Instant::now()).is_none());
+        assert!(a.view().held.active(Instant::now()).is_none());
+    }
+
     /// A still player's states reach another 4-5 times a second, or with
     /// the host's `idle_heartbeat = false` each of them (crate::idle).
     #[test]
@@ -1551,6 +1581,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!b.events().iter().any(|e| matches!(e, Event::Impact { .. })), "nothing else reached b");
         assert!(!c.events().iter().chain(a.events().iter()).any(|e| matches!(e, Event::Impact { .. })), "nor anyone else");
+    }
+
+    #[test]
+    fn a_hit_after_a_teleport_uses_the_new_position_even_without_a_body_pose() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "arriving", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "waiting", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 1).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 1).id.unwrap();
+        let state = PlayerState { seq: 1, health: 200, ..Default::default() };
+        b.send_state(state);
+        wait_for(&a, |v| v.states.contains_key(&ib));
+        for (seq, x) in [(1, 45.), (2, 2.)] {
+            a.send_state(PlayerState { seq, pos: [x, 0., 0.], ..state });
+            wait_for(&b, |v| v.states.get(&ia).is_some_and(|(s, _)| s.pos[0] == x));
+            let hit = Impact::hit(ib, ImpactKind::Melee, 20, 0, [0.; 3]);
+            a.impact(hit);
+            // Same ordered stream. Count every impact up to the following swing.
+            a.melee(Some(ib));
+            let mut hits = Vec::new();
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut swing = false;
+                for e in b.events() {
+                    if matches!(e, Event::Melee { from, .. } if from == ia) { swing = true; }
+                    if matches!(e, Event::Impact { .. }) { hits.push(e); }
+                }
+                if swing { break; }
+                assert!(Instant::now() < end, "swing did not arrive");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if seq == 1 { assert!(hits.is_empty()); }
+            else { assert_eq!(hits, [Event::Impact { from: ia, impact: hit }]); }
+        }
     }
 
     /// The server's resources see each impact and may cancel it.
@@ -2294,7 +2358,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::GRAPPLE | world::LOCAL_POPULATION, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -2591,6 +2655,444 @@ mod tests {
         assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
         a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 5);
         assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+    }
+
+    #[test]
+    fn patrol_approach_reaches_the_observer_with_the_siren_before_the_officer_gets_out() {
+        let (_rt, _server, addr) = serve();
+        let viewer = Client::connect(&addr, "observer", Identity::generate().unwrap()).unwrap();
+        let leader = id_of(&viewer);
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let up = PlayerState { seq: 1, health: 200, ..Default::default() };
+        for c in [&source, &viewer] {
+            assert_ne!(c.view().mod_bits & world::PATROL_APPROACH, 0);
+            c.send_state(up);
+        }
+        until(|| source.view().population_leader == Some(leader));
+        let model = 0xe0d227a44387b3e9;
+        let pos = [395., 0., 0.];
+        source.share(ObjectKind::Ped, model, pos, 0., 1);
+        let seen = wait_for(&viewer, |v| v.objects.values().any(|o| o.model == model));
+        let id = seen.objects.values().find(|o| o.model == model).unwrap().id;
+        let drive = PlayerState { model, pos, time: 100, vehicle: 77, seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            lights: Some(crate::proto::VehicleLights { flags: crate::proto::light_flags::SIREN, siren: 3 }), ..up };
+        let near = PlayerState { seq: 2, time: 300, pos: [150., 0., 0.], ..drive };
+        let foot = PlayerState { seq: 3, time: 500, pos: [20., 0., 0.], model, ..up };
+        for s in [drive, near, foot] {
+            if s.seq > 1 { std::thread::sleep(Duration::from_millis(180)); }
+            source.send_object_state(id, s);
+            let v = wait_for(&viewer, |v| v.object_states.get(&id).is_some_and(|(x, _)| x.time == s.time));
+            let got = v.object_states[&id].0;
+            assert_eq!(v.objects[&id].owner, owner);
+            assert_eq!((got.pos, got.vehicle, got.lights), (s.pos, s.vehicle, s.lights));
+        }
+    }
+
+    #[test]
+    fn a_dispatch_officer_from_the_follower_keeps_one_body_on_foot_and_driving() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "observer", Identity::generate().unwrap()).unwrap();
+        let aid = id_of(&a);
+        let b = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let bid = id_of(&b);
+        for (c, x) in [(&a, 0.), (&b, 10.)] {
+            assert_ne!(c.view().mod_bits & world::DISPATCH, 0);
+            c.send_state(PlayerState { seq: 1, health: 200, pos: [x, 0., 0.], ..Default::default() });
+        }
+        assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
+        assert_eq!(b.view().population_source, Some(aid));
+        let model = 0xe0d227a44387b3e9;
+        let pos = [10., 4., 0.];
+        b.share(ObjectKind::Ped, 50, pos, 0., 1);
+        // The entire street belongs to the other game, including the
+        // far side of the block. The pursuit belongs to this game.
+        b.share(ObjectKind::Vehicle, 51, [145., 0., 0.], 0., PARKED_TAG | 1);
+        b.share(ObjectKind::Ped, model, pos, 0., 2);
+        let seen = wait_for(&a, |v| v.objects.values().any(|o| o.model == model));
+        assert_eq!(seen.objects.len(), 1);
+        let body = seen.objects.values().next().unwrap();
+        assert_eq!((body.owner, body.model), (bid, model));
+        let id = body.id;
+        let foot = PlayerState { model, pos, seq: 1, time: 100, health: 100, ..Default::default() };
+        let car = PlayerState { pos: [11., 4., 0.], seq: 2, time: 200, seat: -1, vehicle: 77,
+            flags: flags::IN_VEHICLE | flags::DRIVER, ..foot };
+        for state in [foot, car] {
+            b.send_object_state(id, state);
+            let v = wait_for(&a, |v| v.object_states.get(&id).is_some_and(|(s, _)| s.time == state.time));
+            let got = v.object_states[&id].0;
+            assert_eq!((got.pos, got.vehicle, got.flags), (state.pos, state.vehicle, state.flags));
+        }
+        // The observer's game finding the same officer must not create another copy.
+        a.share(ObjectKind::Ped, model, car.pos, 0., 1);
+        a.share(ObjectKind::Ped, 55, [20., 4., 0.], 0., 2);
+        let v = wait_for(&a, |v| v.objects.values().any(|o| o.model == 55));
+        assert_eq!(v.objects.len(), 2);
+        assert_eq!(v.objects[&id].owner, bid);
+        // Even a cull cannot hand the pursuit to the observer's AI.
+        b.culled_object(id);
+        let end = wait_for(&a, |v| !v.objects.contains_key(&id));
+        assert!(!end.objects.contains_key(&id) && !end.object_states.contains_key(&id));
+    }
+
+    #[test]
+    fn dispatch_survives_the_players_death_and_in_place_respawn() {
+        let (_rt, _server, addr) = serve();
+        let viewer = Client::connect(&addr, "viewer", Identity::generate().unwrap()).unwrap();
+        let nearby = id_of(&viewer);
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let up = PlayerState { seq: 1, health: 200, ..Default::default() };
+        viewer.send_state(up);
+        source.send_state(up);
+        until(|| viewer.view().states.contains_key(&owner) && source.view().states.contains_key(&nearby));
+
+        let model = 0xe0d227a44387b3e9;
+        let officer = PlayerState { model, pos: [1., 0., 0.], ..up };
+        source.share(ObjectKind::Ped, model, officer.pos, 0., 1);
+        let seen = wait_for(&viewer, |v| !v.objects.is_empty());
+        let id = seen.objects.values().next().unwrap().id;
+        source.send_object_state(id, officer);
+        until(|| viewer.view().object_states.contains_key(&id));
+
+        // The officer keeps moving through at least one full registry sweep.
+        source.died(None, 0);
+        for seq in 2..=13 {
+            viewer.send_state(PlayerState { seq, ..up });
+            source.send_state(PlayerState { seq, health: 0, flags: flags::DEAD, ..up });
+            source.send_object_state(id, PlayerState { seq, time: seq, pos: [seq as f32, 0., 0.], ..officer });
+            std::thread::sleep(Duration::from_millis(200));
+            let v = viewer.view();
+            assert_eq!(v.objects.get(&id).map(|o| (o.owner, o.owner_epoch)), Some((owner, 0)));
+        }
+        source.respawned();
+        source.send_state(PlayerState { seq: 14, ..up });
+        source.send_object_state(id, PlayerState { seq: 14, time: 14, ..officer });
+        until(|| viewer.view().object_states.get(&id).is_some_and(|(s, _)| s.time == 14));
+
+        // The reliable death and removal can arrive before the first dead pose.
+        source.died(None, 0);
+        source.remove_object(id);
+        let v = wait_for(&viewer, |v| v.objects.get(&id).is_none_or(|o| o.owner != owner));
+        assert_eq!(v.objects.len(), 1);
+        assert_eq!((v.objects[&id].owner, v.objects[&id].owner_epoch), (nearby, 1));
+    }
+
+    #[test]
+    fn dispatch_stays_with_a_nearby_viewer_when_the_source_disconnects() {
+        let (_rt, _server, addr) = serve();
+        let viewer = Client::connect(&addr, "viewer", Identity::generate().unwrap()).unwrap();
+        let nearby = id_of(&viewer);
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let up = PlayerState { seq: 1, health: 200, ..Default::default() };
+        viewer.send_state(up);
+        source.send_state(up);
+        until(|| viewer.view().states.contains_key(&owner) && source.view().states.contains_key(&nearby));
+        let model = 0xe0d227a44387b3e9;
+        source.share(ObjectKind::Ped, model, up.pos, 0., 1);
+        let seen = wait_for(&viewer, |v| !v.objects.is_empty());
+        let id = seen.objects.values().next().unwrap().id;
+        source.send_object_state(id, PlayerState { model, ..up });
+        until(|| viewer.view().object_states.contains_key(&id));
+        source.close();
+        let v = wait_for(&viewer, |v| !v.players.contains_key(&owner)
+            && v.objects.get(&id).is_none_or(|o| o.owner == nearby));
+        assert_eq!(v.objects.get(&id).map(|o| (o.owner, o.owner_epoch)), Some((nearby, 1)));
+        assert!(!viewer.events().iter().any(|e| matches!(e, Event::Removed(gone) if *gone == id)));
+    }
+
+    #[test]
+    fn patrol_returns_to_the_driver_even_when_another_viewer_is_closer_to_the_car() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let viewer = join("viewer");
+        let nearby = id_of(&viewer);
+        let source = join("source");
+        let owner = id_of(&source);
+        let other = join("other");
+        let legacy = Client::connect_without_patrol_parked(&addr, "legacy", Identity::generate().unwrap()).unwrap();
+        id_of(&legacy);
+        assert_eq!(legacy.view().mod_bits & world::EMERGENCY_VEHICLES, 0);
+        let up = PlayerState { seq: 1, health: 200, ..Default::default() };
+        viewer.send_state(up);
+        source.send_state(up);
+        other.send_state(PlayerState { pos: [15., 0., 0.], ..up });
+        legacy.send_state(PlayerState { pos: [60., 0., 0.], ..up });
+        until(|| source.view().population_leader == Some(nearby) && source.view().states.len() == 3);
+        let model = 0xe0d227a44387b3e9;
+        let driving = PlayerState { model, pos: [15., 0., 0.], vehicle: 77, seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER, ..up };
+        source.share(ObjectKind::Ped, model, driving.pos, 0., 1);
+        let seen = wait_for(&viewer, |v| !v.objects.is_empty());
+        let id = seen.objects.values().next().unwrap().id;
+        source.send_object_state(id, driving);
+        until(|| viewer.view().object_states.contains_key(&id));
+        source.send_object_state(id, PlayerState { seq: 2, pos: [14., 0., 0.], model, ..up });
+        until(|| viewer.view().object_states[&id].0.vehicle == 0);
+        source.share(ObjectKind::Vehicle, 77, driving.pos, 0., PARKED_TAG | 1);
+        let seen = wait_for(&viewer, |v| v.objects.len() == 2);
+        let car = seen.objects.values().find(|o| o.kind == ObjectKind::Vehicle).unwrap().id;
+        for observer in [&viewer, &other] {
+            until(|| observer.view().parked_patrols.get(&id) == Some(&car));
+            let v = observer.view();
+            assert!(v.patrol_returns.is_empty());
+            assert_eq!((v.objects[&id].owner, v.objects[&car].owner), (owner, owner));
+        }
+        until(|| legacy.view().objects.contains_key(&car) && source.view().objects.contains_key(&car));
+        assert!(legacy.view().parked_patrols.is_empty() && source.view().parked_patrols.is_empty());
+        source.send_object_state(id, PlayerState { seq: 3, model, ..up });
+        until(|| viewer.view().object_states[&id].0.pos == up.pos);
+        source.close();
+        let grant = wait_for(&viewer, |v| !v.players.contains_key(&owner) && v.objects[&id].owner == nearby);
+        assert_eq!(grant.objects[&car].owner, nearby);
+        assert_eq!(grant.patrol_returns.get(&id), Some(&car));
+        assert!(grant.parked_patrols.is_empty());
+        until(|| other.view().objects[&id].owner == nearby && legacy.view().objects[&id].owner == nearby);
+        assert!(other.view().parked_patrols.is_empty() && other.view().patrol_returns.is_empty());
+        assert!(legacy.view().parked_patrols.is_empty());
+        viewer.send_object_state(car, PlayerState { pos: driving.pos, vehicle: 77, ..up });
+        viewer.send_object_state(id, PlayerState { seat_parent: car, ..driving });
+        until(|| other.view().object_states.get(&id).is_some_and(|(s, _)| s.seat_parent == car));
+        viewer.remove_object(id);
+        until(|| !viewer.view().objects.contains_key(&id));
+        viewer.remove_object(car);
+        until(|| !viewer.view().objects.contains_key(&car));
+        assert!(viewer.view().patrol_returns.is_empty());
+    }
+
+    #[test]
+    fn rescue_dispatch_links_a_fire_engine_and_leaves_an_ordinary_worker_alone() {
+        let (_rt, _server, addr) = serve();
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let viewer = Client::connect(&addr, "viewer", Identity::generate().unwrap()).unwrap();
+        let nearby = id_of(&viewer);
+        let up = PlayerState { seq: 1, health: 200, ..Default::default() };
+        source.send_state(up);
+        viewer.send_state(up);
+        until(|| viewer.view().population_leader == Some(owner) && source.view().states.contains_key(&nearby));
+        let model = 0xea63208e69650ea6;
+        let engine = 0x9f174535f0776a5b;
+        source.share(ObjectKind::Ped, model, up.pos, 0., 1);
+        source.share(ObjectKind::Ped, model, [8., 0., 0.], 0., 2);
+        let seen = wait_for(&viewer, |v| v.objects.len() == 2);
+        let crew = seen.objects.values().find(|o| o.pos == up.pos).unwrap().id;
+        let worker = seen.objects.values().find(|o| o.id != crew).unwrap().id;
+        source.send_object_state(worker, PlayerState { model, pos: [8., 0., 0.], ..up });
+        source.send_object_state(crew, PlayerState { model, vehicle: engine, seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER, ..up });
+        until(|| viewer.view().object_states.len() == 2);
+        source.send_object_state(crew, PlayerState { seq: 2, model, ..up });
+        until(|| viewer.view().object_states[&crew].0.vehicle == 0);
+        source.share(ObjectKind::Vehicle, engine, up.pos, 0., PARKED_TAG | 1);
+        let parked = wait_for(&viewer, |v| v.parked_patrols.contains_key(&crew));
+        let car = parked.parked_patrols[&crew];
+        assert_eq!(parked.objects[&car].model, engine);
+        assert!(!parked.parked_patrols.contains_key(&worker));
+        source.close();
+        until(|| viewer.view().patrol_returns.get(&crew) == Some(&car));
+    }
+
+    #[test]
+    fn a_late_joiner_tracks_an_already_moving_dispatch_officer() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| {
+            let c = Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+            let id = id_of(&c);
+            assert_ne!(c.view().mod_bits & world::DISPATCH, 0);
+            (c, id)
+        };
+        let (first, leader) = join("first");
+        let (source, owner) = join("source");
+        let near = PlayerState { seq: 1, health: 200, ..Default::default() };
+        first.send_state(near);
+        source.send_state(PlayerState { pos: [10., 0., 0.], ..near });
+        until(|| source.view().population_leader == Some(leader));
+
+        let model = 0xe0d227a44387b3e9;
+        source.share(ObjectKind::Ped, model, [10., 4., 0.], 0., 1);
+        let seen = wait_for(&first, |v| !v.objects.is_empty());
+        let id = seen.objects.values().next().unwrap().id;
+        let driving = PlayerState {
+            seq: 1, time: 100, model, health: 100, pos: [16., 4., 0.], heading: 90.,
+            velocity: [10., 0., 0.], speed: 10., seat: -1, vehicle: 77,
+            flags: flags::IN_VEHICLE | flags::DRIVER, ..Default::default()
+        };
+        source.send_object_state(id, driving);
+        // The relay must have the moving car before the third peer connects.
+        until(|| first.view().object_states.contains_key(&id));
+        let (late, viewer) = join("late");
+        let welcome = late.view();
+        assert_eq!(welcome.objects.len(), 1);
+        let officer = &welcome.objects[&id];
+        assert_eq!((officer.owner, officer.model), (owner, model));
+        assert_eq!((officer.pos, officer.heading), (driving.pos, driving.heading));
+
+        late.send_state(near);
+        until(|| source.view().states.contains_key(&viewer));
+        let next = PlayerState { seq: 2, time: 200, pos: [17., 4., 0.], ..driving };
+        source.send_object_state(id, next);
+        let v = wait_for(&late, |v| v.object_states.get(&id).is_some_and(|(s, _)| s.time == next.time));
+        assert_eq!(v.object_history[&id].back().unwrap().0, next);
+        assert_eq!(v.objects.len(), 1);
+        assert_eq!(v.objects[&id].owner, owner);
+    }
+
+    #[test]
+    fn local_population_is_shared_even_when_the_group_leader_is_far_away() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let far = join("far");
+        let first = id_of(&far);
+        let source = join("near");
+        let second = id_of(&source);
+        let viewer = join("viewer");
+        let third = id_of(&viewer);
+        let send = |seq| {
+            for (client, x) in [(&far, 0.), (&source, 300.), (&viewer, 310.)] {
+                client.send_state(PlayerState { health: 200, seq, pos: [x, 0., 0.], ..Default::default() });
+            }
+        };
+        send(1);
+        until(|| viewer.view().population_source == Some(second) && source.view().population_source == Some(second));
+        assert_eq!(viewer.view().population_leader, Some(first));
+        send(2);
+        until(|| source.view().states.get(&third).is_some_and(|(s, _)| s.seq == 2)
+            && viewer.view().states.get(&second).is_some_and(|(s, _)| s.seq == 2));
+
+        for (c, model) in [(&source, 10), (&viewer, 20)] {
+            c.share(ObjectKind::Ped, model, [306., 0., 0.], 0., 1);
+            c.share(ObjectKind::Vehicle, model + 1, [309., 0., 0.], 0., PARKED_TAG | 1);
+            // An ordinary object is a barrier on this connection's reliable stream.
+            c.spawn_object(ObjectKind::Vehicle, model + 2, [301., 0., 0.], 0.);
+        }
+        let ready = |v: &View| [12, 22].iter().all(|model| v.objects.values().any(|o| o.model == *model));
+        for client in [&source, &viewer] {
+            let view = wait_for(client, ready);
+            let mut models: Vec<_> = view.objects.values().map(|o| o.model).collect();
+            models.sort_unstable();
+            assert_eq!(models, [10, 11, 12, 22]);
+        }
+        let late = join("late");
+        let view = wait_for(&late, ready);
+        assert!(ready(&view));
+        assert_eq!(view.objects, viewer.view().objects);
+        // Keep the existing IDs when the game that supplied them leaves.
+        let ids: Vec<_> = view.objects.values().filter(|o| o.model == 10 || o.model == 11).map(|o| o.id).collect();
+        assert_eq!(ids.len(), 2);
+        source.close();
+        until(|| ids.iter().all(|id| viewer.view().objects.get(id).is_some_and(|o| o.owner == third && o.owner_epoch == 1)));
+    }
+
+    #[test]
+    fn local_population_removes_a_culled_ped_from_both_games_on_the_same_street() {
+        let (_rt, _server, addr) = serve();
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let viewer = Client::connect(&addr, "viewer", Identity::generate().unwrap()).unwrap();
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        source.send_state(state);
+        viewer.send_state(PlayerState { pos: [10., 0., 0.], ..state });
+        until(|| source.view().population_source == Some(owner) && viewer.view().population_source == Some(owner));
+
+        source.share(ObjectKind::Ped, 10, [5., 0., 0.], 0., 1);
+        let shared = wait_for(&viewer, |v| !v.objects.is_empty());
+        let id = shared.objects.values().next().unwrap().id;
+        source.send_object_state(id, PlayerState { model: 10, pos: [5., 0., 0.], ..state });
+        until(|| viewer.view().object_states.contains_key(&id));
+        source.culled_object(id);
+        // A reliable message after the cull distinguishes removal from transfer.
+        source.spawn_object(ObjectKind::Vehicle, 12, [12., 0., 0.], 0.);
+        for game in [&source, &viewer] {
+            let view = wait_for(game, |v| v.objects.values().any(|o| o.model == 12));
+            assert!(view.objects.values().any(|o| o.model == 12));
+            assert!(!view.objects.contains_key(&id) && !view.object_states.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn local_population_hands_a_culled_ped_to_the_source_of_its_new_street() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let west = join("west");
+        let owner = id_of(&west);
+        let viewer = join("viewer");
+        let follower = id_of(&viewer);
+        let east = join("east");
+        let next = id_of(&east);
+        assert!(follower < next);
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        for (c, x) in [(&west, 0.), (&viewer, 20.), (&east, 150.)] {
+            c.send_state(PlayerState { pos: [x, 0., 0.], ..state });
+        }
+        until(|| west.view().population_source == Some(owner) && viewer.view().population_source == Some(owner)
+            && east.view().population_source == Some(next));
+        // The follower is closer and joined earlier, but the ped crossed into the east street.
+        west.share(ObjectKind::Ped, 10, [70., 0., 0.], 0., 1);
+        let shared = wait_for(&east, |v| !v.objects.is_empty());
+        let id = shared.objects.values().next().unwrap().id;
+        west.send_object_state(id, PlayerState { model: 10, pos: [80., 0., 0.], ..state });
+        until(|| east.view().object_states.contains_key(&id));
+        west.culled_object(id);
+        let view = wait_for(&viewer, |v| v.objects.get(&id).is_some_and(|o| o.owner != owner));
+        assert_eq!(view.objects.get(&id).map(|o| (o.owner, o.owner_epoch)), Some((next, 1)));
+    }
+
+    #[test]
+    fn local_population_sources_receive_the_same_junction_assignment() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "west", Identity::generate().unwrap()).unwrap();
+        let west = id_of(&a);
+        let b = Client::connect(&addr, "east", Identity::generate().unwrap()).unwrap();
+        let east = id_of(&b);
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        a.send_state(state);
+        b.send_state(PlayerState { pos: [150., 0., 0.], ..state });
+        until(|| a.view().population_adjacent == [east] && b.view().population_adjacent == [west]);
+        assert_eq!(a.view().population_source, Some(west));
+        assert_eq!(b.view().population_source, Some(east));
+        for (c, model) in [(&a, 10), (&b, 20)] {
+            c.share(ObjectKind::Ped, model, [75., 0., 0.], 0., 1);
+            c.share(ObjectKind::Vehicle, model + 1, [80., 0., 0.], 0., PARKED_TAG | 1);
+            c.spawn_object(ObjectKind::Vehicle, model + 2, [55., 0., 0.], 0.);
+        }
+        let ready = |v: &View| [12, 22].iter().all(|model| v.objects.values().any(|o| o.model == *model));
+        let v = wait_for(&a, ready);
+        assert!(ready(&v));
+        let mut models: Vec<_> = v.objects.values().map(|o| o.model).collect();
+        models.sort_unstable();
+        assert_eq!(models, [10, 12, 21, 22]);
+        assert_eq!(wait_for(&b, ready).objects, v.objects);
+    }
+
+    #[test]
+    fn local_population_returns_to_group_rules_with_an_older_player() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "first", Identity::generate().unwrap()).unwrap();
+        let first = id_of(&a);
+        let b = Client::connect(&addr, "second", Identity::generate().unwrap()).unwrap();
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        a.send_state(state);
+        b.send_state(state);
+        until(|| b.view().population_source == Some(first));
+        let old = Client::connect_without_local_population(&addr, "older", Identity::generate().unwrap()).unwrap();
+        let old_id = id_of(&old);
+        assert_eq!(old.view().mod_bits & world::LOCAL_POPULATION, 0);
+        old.send_state(state);
+        a.send_state(PlayerState { seq: 2, ..state });
+        b.send_state(PlayerState { seq: 2, ..state });
+        until(|| old.view().population_leader == Some(first)
+            && a.view().population_followers == 2 && b.view().population_source.is_none());
+        assert_eq!(old.view().population_source, None);
+        assert_eq!(a.view().population_source, None);
+        assert_eq!(b.view().population_leader, Some(first));
+        old.close();
+        until(|| !a.view().players.contains_key(&old_id));
+        a.send_state(PlayerState { seq: 3, ..state });
+        b.send_state(PlayerState { seq: 3, ..state });
+        until(|| b.view().population_source == Some(first));
     }
 
     #[test]

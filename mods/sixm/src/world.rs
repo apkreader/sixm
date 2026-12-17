@@ -948,8 +948,8 @@ mod seat_count_tests {
 
 /// `TASK_ENTER_VEHICLE(ped, vehicle, no time limit, seat, walking pace, 1)`:
 /// walks to that seat's door, opens it and sits.
-pub fn board(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) {
-    m.call(n::TASK_ENTER_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(-1).int(seat).float(1.0).int(1));
+pub fn board(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) -> bool {
+    m.call(n::TASK_ENTER_VEHICLE, &Args::new().guid(ped).guid(vehicle).int(-1).int(seat).float(1.0).int(1)).is_some()
 }
 
 /// How fast `entity` spins (`_GET_ENTITY_ANGULAR_VELOCITY`): world axes,

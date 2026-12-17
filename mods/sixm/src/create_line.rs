@@ -105,10 +105,11 @@ impl Line {
 
     /// A copy we asked for was found (or the game made it and we couldn't
     /// tell it apart): one less waits.
-    pub(crate) fn found(&mut self, now: Instant) {
-        if !self.asked.is_empty() {
-            self.asked.remove(0);
-        }
+    pub(crate) fn found(&mut self, now: Instant, submitted: Instant) {
+        // Copies can finish out of order. Removing the oldest would let
+        // every later success extend the lifetime of an abandoned request.
+        let Some(i) = self.asked.iter().position(|&at| at == submitted) else { return };
+        self.asked.remove(i);
         self.found = Some(now);
         self.n.found = self.n.found.saturating_add(1);
     }
@@ -126,11 +127,15 @@ fn with<R>(f: impl FnOnce(&mut Line) -> R) -> R {
 pub(crate) fn turn() -> Turn {
     with(|l| l.turn(Instant::now(), None))
 }
-pub(crate) fn asked(trickle: bool) {
-    with(|l| l.asked(Instant::now(), trickle));
+pub(crate) fn asked(trickle: bool) -> Instant {
+    with(|l| {
+        let submitted = Instant::now();
+        l.asked(submitted, trickle);
+        submitted
+    })
 }
-pub(crate) fn found() {
-    with(|l| l.found(Instant::now()));
+pub(crate) fn found(submitted: Instant) {
+    with(|l| l.found(Instant::now(), submitted));
 }
 /// How often [`report`] says something.
 const REPORT_EVERY: Duration = Duration::from_secs(10);
@@ -178,14 +183,39 @@ mod tests {
         }
         // Long after the old five seconds, still full.
         assert_eq!(l.turn(t + Duration::from_secs(10), None), Turn::Hold);
-        l.found(t + Duration::from_secs(11));
+        l.found(t + Duration::from_secs(11), t);
         assert_eq!(l.turn(t + Duration::from_secs(11), None), Turn::Ask);
+    }
+
+    #[test]
+    fn a_later_completion_does_not_extend_an_abandoned_request() {
+        let (mut l, t) = (Line::default(), t0());
+        l.asked(t, false);
+        let next = t + Duration::from_secs(29);
+        l.asked(next, false);
+        l.found(next + Duration::from_secs(1), next);
+        assert_eq!(l.waiting(t + Duration::from_secs(59)), 1);
+        assert_eq!(l.waiting(t + COUNTS_FOR), 0);
+        assert_eq!(l.n.expired, 1);
+    }
+
+    #[test]
+    fn a_late_receipt_does_not_release_a_different_request() {
+        let (mut l, t) = (Line::default(), t0());
+        l.asked(t, false);
+        let next = t + COUNTS_FOR;
+        assert_eq!(l.waiting(next), 0);
+        l.asked(next, false);
+        l.found(next + Duration::from_secs(1), t);
+        assert_eq!(l.waiting(next + Duration::from_secs(2)), 1);
+        assert_eq!(l.n.found, 0);
     }
 
     #[test]
     fn the_games_own_count_holds_copies_too() {
         let (mut l, t) = (Line::default(), t0());
-        l.found(t);
+        l.asked(t, false);
+        l.found(t, t);
         assert_eq!(l.turn(t, Some(LINE as u32 - 1)), Turn::Ask);
         assert_eq!(l.turn(t, Some(LINE as u32)), Turn::Hold, "the game's line is long: players first");
     }
@@ -209,7 +239,7 @@ mod tests {
         at += TRICKLE_EVERY;
         assert_eq!(l.turn(at, None), Turn::Hold, "never past {MOST}");
         // Something is found: the line isn't stuck any more.
-        l.found(at);
+        l.found(at, t);
         assert_eq!(l.turn(at + TRICKLE_EVERY, None), Turn::Hold);
     }
 
@@ -219,7 +249,7 @@ mod tests {
         for _ in 0..LINE {
             l.asked(t, false);
         }
-        l.found(t + Duration::from_secs(1));
+        l.found(t + Duration::from_secs(1), t);
         assert_eq!(l.waiting(t + Duration::from_secs(59)), LINE - 1);
         assert_eq!(l.waiting(t + COUNTS_FOR), 0);
         assert_eq!(l.n.expired, (LINE - 1) as u32);
@@ -229,7 +259,8 @@ mod tests {
     #[test]
     fn a_game_line_full_of_others_requests_is_stuck_after_thirty_seconds_without_a_find() {
         let (mut l, t) = (Line::default(), t0());
-        l.found(t);
+        l.asked(t, false);
+        l.found(t, t);
         assert_eq!(l.turn(t + Duration::from_secs(10), Some(20)), Turn::Hold);
         assert_eq!(l.turn(t + STUCK_AFTER, Some(20)), Turn::Trickle);
     }

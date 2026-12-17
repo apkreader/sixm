@@ -123,7 +123,7 @@ pub(crate) fn full() -> bool {
 }
 
 fn near_full(script_cars: u32) -> bool {
-    script_cars + 3 >= MOST_SCRIPT_CARS
+    script_cars >= MOST_SCRIPT_CARS - 3
 }
 
 #[test]
@@ -132,25 +132,30 @@ fn the_title_is_full_at_its_last_few_cars() {
     assert!(near_full(97) && near_full(100) && near_full(130));
 }
 
-fn leaves_room(script_cars: Option<u32>) -> bool {
-    script_cars.is_none_or(|n| n < MOST_SCRIPT_CARS - KEPT_FOR_PLAYERS)
+// Patrols can draw from the reserve until the title is nearly full.
+// Ordinary traffic still leaves the whole reserve for players.
+fn leaves_room(script_cars: Option<u32>, patrol: bool) -> bool {
+    script_cars.is_none_or(|n| if patrol { !near_full(n) } else { n < MOST_SCRIPT_CARS - KEPT_FOR_PLAYERS })
 }
 
 /// Whether a copy of a street or parked car may still be made. Read a few
 /// times a second: every waiting copy asks every tick.
-pub(crate) fn room_for_street_cars() -> bool {
-    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+pub(crate) fn room_for_street_cars(patrol: bool) -> bool {
+    static LAST: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match *last {
-        Some((at, room)) if at.elapsed() < Duration::from_millis(100) => room,
-        _ => { let room = leaves_room(script_cars()); *last = Some((Instant::now(), room)); room }
-    }
+    let count = match *last {
+        Some((at, count)) if at.elapsed() < Duration::from_millis(100) => count,
+        _ => { let count = script_cars(); *last = Some((Instant::now(), count)); count }
+    };
+    leaves_room(count, patrol)
 }
 
 #[test]
 fn street_cars_leave_places_for_players() {
-    assert!(leaves_room(None) && leaves_room(Some(79)));
-    assert!(!leaves_room(Some(80)) && !leaves_room(Some(100)));
+    assert!(leaves_room(None, false) && leaves_room(Some(79), false));
+    assert!(!leaves_room(Some(80), false) && !leaves_room(Some(100), false));
+    assert!(leaves_room(Some(80), true) && leaves_room(Some(96), true));
+    assert!(!leaves_room(Some(97), true) && !leaves_room(Some(100), true));
 }
 
 /// Entries in the ring: far more than requests in flight.

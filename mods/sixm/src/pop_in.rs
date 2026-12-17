@@ -58,6 +58,7 @@ struct Track {
     start: Instant,
     prev: Instant,
     reason: usize,
+    // Keep the retired distance gate at index zero for existing stats readers.
     waits: [Duration; 6],
     body: Option<Body>,
     // Snapshot: no verified binding, off-target, near target, unknown.
@@ -146,12 +147,6 @@ impl Meter {
         t.reason = OTHER;
         if active {
             t.status = if t.body.is_some() { 4 } else { 0 };
-        }
-    }
-
-    pub(super) fn outer(&mut self, id: u32) {
-        if let Some(t) = self.tracks.get_mut(&id) {
-            t.reason = 0;
         }
     }
 
@@ -274,7 +269,7 @@ mod tests {
         let pos = Vector3::default();
         let car = Guid { low: 3, high: 4 };
         m.state(7, &s, Some(230.), Duration::ZERO, start);
-        m.outer(7);
+        m.after(7, Slot::None, Slot::None, Some(pos), start);
         for secs in [2, 3] {
             let now = start + Duration::from_secs(secs);
             m.state(7, &s, Some(40.), Duration::ZERO, now);
@@ -283,7 +278,7 @@ mod tests {
         }
         assert_eq!(m.shown.distance, [1, 0, 0, 0, 0]);
         assert_eq!(m.shown.age, [0, 0, 1, 0]);
-        assert_eq!(m.shown.cause[0], 1);
+        assert_eq!(m.shown.cause[1], 1);
         for _ in 0..2 {
             m.after(
                 7,

@@ -1240,6 +1240,8 @@ fn log_probe_once(
 #[derive(Debug, Default)]
 pub(crate) struct WalkState {
     walker: Walker,
+    contact: Option<(Guid, Instant)>,
+    officer: bool,
     loco_boosted: bool,
     last_tick: Option<Instant>,
     last_ped: Option<Guid>,
@@ -1265,7 +1267,86 @@ struct WalkTrace {
     deferred: bool,
 }
 
+// An officer's gait comes from the game. Use pace to close an along-track
+// gap, with only a small trim for drift while the feet are moving.
+fn officer_settings(s: &PlayerState) -> LocoSettings {
+    let speed = speed_xy(s.velocity);
+    LocoSettings {
+        converge_mps: (speed * 0.3).clamp(0.25, 1.6),
+        converge_gain: 0.05,
+        catchup: 0.9,
+        ..LocoSettings::DEFAULT
+    }
+}
+
+fn contact_turn(from: f32, to: f32, dt: f32) -> Option<f32> {
+    if !from.is_finite() || !to.is_finite() {
+        return None;
+    }
+    let limit = 360. * sanitize_dt(dt);
+    let change = heading_delta_deg(from, to);
+    (change.abs() > 0.5).then(|| (from + change.clamp(-limit, limit)).rem_euclid(360.))
+}
+
 impl WalkState {
+    /// A close pair already has playback on both skeletons. A new go-to
+    /// would turn each body towards its own moving spot during the hold.
+    pub(crate) fn contact_step(
+        &mut self,
+        m: &Mod,
+        ped: Guid,
+        at: Vector3,
+        s: &PlayerState,
+        now: Instant,
+    ) -> bool {
+        let Some(heading) = world::heading(m, ped) else {
+            return false;
+        };
+        if !heading.is_finite()
+            || !s.heading.is_finite()
+            || !(0.0..=1.6).contains(&at.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2])))
+            || (at.z - s.pos[2]).abs() > CONVERGE_Z_MAX_M
+        {
+            return false;
+        }
+        let continuing = self
+            .contact
+            .is_some_and(|(g, t)| g == ped && now.saturating_duration_since(t).as_millis() < 150);
+        let dt = self.last_tick.map_or(DEFAULT_DT_S, |t| {
+            sanitize_dt(now.saturating_duration_since(t).as_secs_f32())
+        });
+        if !continuing {
+            self.reset(m, Some(ped));
+            world::end_tasks(m, ped);
+            crate::stats::event("ev=dispatch_contact action=follow".to_string());
+        }
+        self.contact = Some((ped, now));
+        self.last_tick = Some(now);
+        // Keep the game in charge of ground height. The paired pose supplies
+        // the drop to the ground, independently of the entity's floor.
+        let goal = [s.pos[0], s.pos[1], at.z];
+        let settings = LocoSettings {
+            converge_mps: 3.5,
+            converge_gain: 0.3,
+            ..LocoSettings::DEFAULT
+        };
+        if let Some(step) = soft_converge(&settings, [at.x, at.y, at.z], goal, dt)
+            && !set_position_light(ped, step.pos)
+        {
+            self.contact = None;
+            return false;
+        }
+        if let Some(h) = contact_turn(heading, s.heading, dt) {
+            world::set_heading(m, ped, h);
+        }
+        true
+    }
+
+    pub(crate) fn normal_step(&mut self, officer: bool) {
+        self.contact = None;
+        self.officer = officer;
+    }
+
     pub(crate) fn forget(&mut self) {
         self.walker.forget();
     }
@@ -1307,7 +1388,12 @@ impl WalkState {
         if !grounded || !is_copy_animating(moving, read_current_mbr(ped)) {
             return;
         }
-        if let Some(conv) = soft_converge(&LocoSettings::DEFAULT, [at.x, at.y, at.z], s.pos, dt_s)
+        let settings = if self.officer {
+            officer_settings(s)
+        } else {
+            LocoSettings::DEFAULT
+        };
+        if let Some(conv) = soft_converge(&settings, [at.x, at.y, at.z], s.pos, dt_s)
             && set_position_light(ped, conv.pos)
         {
             self.trace.converge = conv.step_m;
@@ -1328,6 +1414,7 @@ impl WalkState {
             self.loco_boosted = false;
         }
         self.walker.reset_handback();
+        self.contact = None;
         self.last_tick = None;
     }
 }
@@ -1407,7 +1494,11 @@ pub(crate) fn steer(
         hold,
     };
 
-    let settings = LocoSettings::DEFAULT;
+    let settings = if state.officer {
+        officer_settings(s)
+    } else {
+        LocoSettings::DEFAULT
+    };
     let tier = if player_replica {
         PedOrderTier::Friend
     } else {
@@ -1746,6 +1837,32 @@ fn set_position_light(ped: Guid, pos: [f32; 3]) -> bool {
         true
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn walking_officers_use_their_stride_for_most_of_the_correction() {
+        let s = PlayerState {
+            speed: 1.5,
+            velocity: [1.5, 0., 0.],
+            ..Default::default()
+        };
+        let set = officer_settings(&s);
+        let step = soft_converge(&set, [0.; 3], [1., 0., 0.], 1. / 60.).unwrap();
+        assert!(step.step_m <= 0.01);
+        assert!(set.converge_mps < LocoSettings::DEFAULT.converge_mps);
+    }
+
+    #[test]
+    fn arrest_heading_follows_the_short_arc_and_never_chases_a_half_turn_in_one_tick() {
+        assert!((contact_turn(359., 1., 0.02).unwrap() - 1.).abs() < 0.01);
+        assert!((contact_turn(1., 359., 0.02).unwrap() - 359.).abs() < 0.01);
+        assert!(heading_delta_deg(0., contact_turn(0., 180., 0.02).unwrap()).abs() <= 8.);
+        assert_eq!(contact_turn(0., f32::NAN, 0.02), None);
+    }
 }
 
 #[cfg(test)]

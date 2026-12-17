@@ -31,9 +31,96 @@ pub const STREAM_FILES: u32 = 2048;
 /// near a car tuned to it, and tells it the station's name (`sixm:station`). A
 /// player who turned server radio off withholds it, and gets neither.
 pub const STATION_AUDIO: u32 = 4096;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO; // MAP stays off
+/// The held player's visual pose during a close-range grapple.
+pub const GRAPPLE: u32 = 524288;
+/// Dispatch officers shared from a nearby player's pursuit on the usual ped stream.
+pub const DISPATCH: u32 = 8192;
+/// Accept an existing officer as ambient after the pursuit leaves the scene.
+pub const DISPATCH_HANDOFF: u32 = 16384;
+/// Pair a former dispatch driver with its verified parked car on handoff.
+pub const PATROL_RETURN: u32 = 65536;
+/// Share arriving patrol drivers before they reach the pedestrian radius.
+pub const PATROL_APPROACH: u32 = 131072;
+/// Share rescue drivers and link parked response vehicles to their drivers.
+pub const EMERGENCY_VEHICLES: u32 = 262144;
+pub const PATROL_RANGE: f32 = crate::server::RELEVANT;
+/// Accept a server-selected source for nearby pedestrians and traffic.
+pub const LOCAL_POPULATION: u32 = 32768;
+
+/// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
+/// The separate leave distance keeps the source stable near the boundary.
+pub const LOCAL_JOIN: f32 = 120.;
+pub const LOCAL_LEAVE: f32 = 140.;
+
+/// Use the same rule before offering an NPC or car and when admitting it.
+/// Streets can overlap. A bridge above one can have a different source.
+pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, [f32; 3])>) -> Option<u32> {
+    sources.filter_map(|(id, p)| {
+        let dz = p[2] - at[2];
+        let d2 = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + dz * dz;
+        (dz.abs() < 6. && d2 < 200. * 200.).then_some((id, d2))
+    }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(id, _)| id)
+}
+
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 12] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO];
+const FEATURES: [u32; 19] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, GRAPPLE, DISPATCH, DISPATCH_HANDOFF, PATROL_RETURN, PATROL_APPROACH, EMERGENCY_VEHICLES, LOCAL_POPULATION];
+
+/// The Police category also contains story characters. Only the dispatch
+/// models in the bundled list qualify for the population ownership exception.
+pub fn dispatch_model(model: u64) -> bool {
+    static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        // Kerosene ped list (MIT), credited in the source file.
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (category, rest) = line.split_once('|')?;
+            let (name, value) = rest.split_once('|')?;
+            if category != "Police" || !name.contains("_policedispatch_") { return None; }
+            u64::from_str_radix(value, 16).ok()
+        }).collect()
+    });
+    MODELS.contains(&model)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rescue { Medical, Fire }
+
+// Kerosene lists (MIT), credited in the source files. A station employee
+// or hospital worker can be ordinary street population.
+fn crew(model: u64) -> Option<Rescue> {
+    static CREWS: std::sync::LazyLock<Vec<(u64, Rescue)>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("Workers|")?.split_once('|')?;
+            let service = if name.contains("_emt_") { Rescue::Medical }
+                else if name.contains("_firefighteruniform_") { Rescue::Fire }
+                else { return None };
+            Some((u64::from_str_radix(value, 16).ok()?, service))
+        }).collect()
+    });
+    CREWS.iter().find_map(|&(id, service)| (model == id).then_some(service))
+}
+
+fn fleet(vehicle: u64) -> Option<Rescue> {
+    static FLEET: std::sync::LazyLock<Vec<(u64, Rescue)>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../apps/sixm-server/resources/peds/vehicles.txt").lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("Emergency & Military|")?.split_once('|')?;
+            let service = match name {
+                "ambulance" | "ambulance2" => Rescue::Medical,
+                "firetruk2" => Rescue::Fire,
+                _ => return None,
+            };
+            Some((u64::from_str_radix(value, 16).ok()?, service))
+        }).collect()
+    });
+    FLEET.iter().find_map(|&(id, service)| (vehicle == id).then_some(service))
+}
+
+pub fn rescue_model(model: u64) -> bool { crew(model).is_some() }
+pub fn rescue_vehicle(vehicle: u64) -> bool { fleet(vehicle).is_some() }
+pub fn rescue_driver(model: u64, vehicle: u64) -> bool {
+    crew(model).is_some_and(|service| fleet(vehicle) == Some(service))
+}
+pub fn responder_model(model: u64) -> bool { dispatch_model(model) || rescue_model(model) }
+
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -117,7 +204,9 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION));
+        assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
+        assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -148,7 +237,37 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | GRAPPLE | DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES | LOCAL_POPULATION));
+    }
+    #[test]
+    fn dispatch_requires_both_offers_and_only_recognizes_dispatch_models() {
+        let old = ENABLED & !(DISPATCH | DISPATCH_HANDOFF | PATROL_RETURN | PATROL_APPROACH | EMERGENCY_VEHICLES);
+        assert_eq!(negotiate(old, offer()), Some(old));
+        assert_eq!(accepted(Some(old)), Some(old));
+        assert_eq!(accepted(offer()).unwrap() & DISPATCH, DISPATCH);
+        assert!(dispatch_model(0xe0d227a44387b3e9));
+        assert!(!dispatch_model(0x3544d53f5e91b166)); // story deputy
+        assert!(!dispatch_model(0));
+    }
+    #[test]
+    fn dispatch_and_rescue_crews_use_their_own_models() {
+        let emt = 0x6134999300302880;
+        let firefighter = 0xea63208e69650ea6;
+        let engine = 0x9f174535f0776a5b;
+        for model in [emt, firefighter] {
+            assert!(rescue_model(model) && responder_model(model) && !dispatch_model(model));
+        }
+        let officer = 0xe0d227a44387b3e9;
+        assert!(responder_model(officer) && !rescue_model(officer));
+        for other in [0x8eb4dcf5d5e5a2d4, 0x3c3e8979e6dcf578, 0] {
+            assert!(!responder_model(other), "hospital staff and station workers stay ordinary");
+        }
+        for ambulance in [0x3b0670bea7102573, 0x4987c27afc041e6d] {
+            assert!(rescue_vehicle(ambulance) && rescue_driver(emt, ambulance));
+            assert!(!rescue_driver(firefighter, ambulance));
+        }
+        assert!(rescue_vehicle(engine) && rescue_driver(firefighter, engine));
+        assert!(!rescue_vehicle(0) && !rescue_driver(emt, engine) && !rescue_driver(0, 0));
     }
     #[test]
     fn compact_voice_needs_both_sides() {

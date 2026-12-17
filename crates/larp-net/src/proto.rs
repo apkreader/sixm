@@ -904,6 +904,10 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// Sent to the new driver owner between the vehicle and officer grants.
+    PatrolReturn { officer: u32, car: u32 },
+    /// A visual link for observers after both original grants. Neither owner changes.
+    PatrolParked { officer: u32, car: u32 },
     /// SHARED_WANTED only. A higher level from another confirmed occupant.
     Wanted { object: u32, from: u32, level: u8 },
     Thing { item: SmallThing },
@@ -983,7 +987,17 @@ pub enum ServerMsg {
     /// Whose game runs the people around you: `leader` (you hide your own
     /// and show clones of theirs), or yours when `None`, with `followers`
     /// players near you showing clones of yours. Sent when it changes.
-    Population { leader: Option<u32>, followers: u32 },
+    Population {
+        leader: Option<u32>,
+        followers: u32,
+        /// LOCAL_POPULATION only. The server may choose a nearer
+        /// source than the group leader, including the receiver itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
+        /// Other sources with overlapping streets. Positions already arrive in player states.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        adjacent: Vec<u32>,
+    },
 }
 
 /// Real driver control inputs read from a road/bike vehicle's control
@@ -1486,13 +1500,17 @@ const ECHO: u8 = 2;
 const OBJECT: u8 = 3;
 const STATE_LEN: usize = 1 + 4 + 4 + 4 + 12 + 4 + 4 + 12 + 2 + 2 + 8 + 8 + 8 + 4 + 4 + 1 + 12 + 1;
 
+fn seated_parent(player: bool, vehicle: u64, bits: u16, seat: i8) -> bool {
+    vehicle != 0 && bits & flags::IN_VEHICLE != 0 && seat >= -1
+        && (player || (seat == -1 && bits & flags::DRIVER != 0))
+}
+
 impl Datagram {
     pub fn encode(&self) -> Vec<u8> {
         let capacity = match *self {
             Datagram::Echo { .. } => 17,
             Datagram::State { state: s, .. } | Datagram::Object { state: s, .. } => {
-                let parent = matches!(self, Datagram::State { .. }) && s.seat_parent != 0
-                    && s.vehicle != 0 && s.flags & flags::IN_VEHICLE != 0 && s.seat >= -1;
+                let parent = s.seat_parent != 0 && seated_parent(matches!(self, Datagram::State { .. }), s.vehicle, s.flags, s.seat);
                 STATE_LEN + 8 * usize::from(parent)
                     + 8 * usize::from(s.driver_inputs.is_some() && s.vehicle != 0)
                     + 6 * usize::from(s.lights.is_some())
@@ -1529,8 +1547,7 @@ impl Datagram {
                 // Old p11 readers consume the fixed prefix (plus SP01 at STATE_LEN);
                 // an old relay drops trailing extensions. Keep SP01 first so old
                 // builds continue reading seat_parent at STATE_LEN.
-                if matches!(self, Datagram::State { .. }) && s.seat_parent != 0
-                    && s.vehicle != 0 && s.flags & flags::IN_VEHICLE != 0 && s.seat >= -1 {
+                if s.seat_parent != 0 && seated_parent(matches!(self, Datagram::State { .. }), s.vehicle, s.flags, s.seat) {
                     b.extend_from_slice(b"SP01");
                     b.extend_from_slice(&s.seat_parent.to_le_bytes());
                 }
@@ -1579,7 +1596,7 @@ impl Datagram {
                 while tail.len() >= 4 {
                     match &tail[..4] {
                         b"SP01" => {
-                            if tag == STATE && vehicle != 0 && state_flags & flags::IN_VEHICLE != 0 && seat >= -1 {
+                            if seated_parent(tag == STATE, vehicle, state_flags, seat) {
                                 if tail.len() < 8 { return None; }
                                 seat_parent = u32::from_le_bytes(tail[4..8].try_into().ok()?);
                                 tail = &tail[8..];
@@ -1784,6 +1801,17 @@ async fn read_sized<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_population_preserves_the_original_message_without_an_assignment() {
+        let wire = br#"{"t":"population","leader":3,"followers":0}"#;
+        let old = ServerMsg::Population { leader: Some(3), followers: 0, source: None, adjacent: vec![] };
+        assert_eq!(serde_json::from_slice::<ServerMsg>(wire).unwrap(), old);
+        assert_eq!(serde_json::to_vec(&old).unwrap(), wire);
+        let shared = ServerMsg::Population { leader: Some(3), followers: 0, source: Some(8), adjacent: vec![11] };
+        let bytes = serde_json::to_vec(&shared).unwrap();
+        assert_eq!(serde_json::from_slice::<ServerMsg>(&bytes).unwrap(), shared);
+    }
 
     #[test]
     fn writer_counts_escaped_bytes_and_respects_each_reader_limit() {
@@ -2021,6 +2049,20 @@ mod tests {
         let e = Datagram::Echo { nonce: 42, sent_micros: 1234 };
         assert_eq!(Datagram::decode(&e.encode()), Some(e));
         assert_eq!(Datagram::decode(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn patrol_seat_keeps_the_legacy_object_prefix_and_only_accepts_a_driver() {
+        let s = PlayerState { vehicle: 17, seat_parent: 84, seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER, ..Default::default() };
+        let object = |state| Datagram::Object { id: 8, state };
+        let bytes = object(s).encode();
+        assert_eq!(Datagram::decode(&bytes), Some(object(s)));
+        assert_eq!(bytes.len(), STATE_LEN + 8);
+        assert_eq!(bytes[..STATE_LEN], object(PlayerState { seat_parent: 0, ..s }).encode());
+        for state in [PlayerState { seat: 0, ..s }, PlayerState { flags: flags::IN_VEHICLE, ..s }] {
+            assert_eq!(object(state).encode().len(), STATE_LEN);
+        }
     }
 
     #[test]

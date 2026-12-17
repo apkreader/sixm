@@ -133,10 +133,18 @@ impl Feed {
     /// game's street life). Kept ones come first: forty parked cars and
     /// passers-by nearer than the car one is racing do not put it back.
     pub fn rank(&mut self, now: Instant, players: Vec<(u32, f32)>, objects: Vec<(u32, f32, bool, bool)>) {
-        self.rank_with_margin(now, players, objects, 0.375);
+        self.rank_with_priority(now, players, objects, |_| false);
     }
 
-    fn rank_with_margin(&mut self, now: Instant, mut players: Vec<(u32, f32)>, mut objects: Vec<(u32, f32, bool, bool)>, margin: f32) {
+    /// Reserve the first available NPC pose slots for close interactions.
+    /// The caller identifies the participants by object id.
+    pub(crate) fn rank_with_priority(&mut self, now: Instant, players: Vec<(u32, f32)>,
+        objects: Vec<(u32, f32, bool, bool)>, priority: impl Fn(u32) -> bool) {
+        self.rank_with_margin(now, players, objects, 0.375, priority);
+    }
+
+    fn rank_with_margin(&mut self, now: Instant, mut players: Vec<(u32, f32)>, mut objects: Vec<(u32, f32, bool, bool)>,
+        margin: f32, priority: impl Fn(u32) -> bool) {
         self.ranked = Some(now);
         let mut old = std::mem::take(&mut self.slots);
         players.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -179,12 +187,23 @@ impl Feed {
             let pose = posed(was.as_ref(), rank, d, [POSE_FULL, POSE_HALF, POSE_THIRD]);
             put(Thing::Player(id), was, pose, state_apart(rank, d, STATE_FULL[0]));
         }
+        // Keep the state order intact. Split the remaining pose ranks into
+        // two ranges, nearest first within each, at the real viewer distance.
         let mut bodies = crowd / 2;
+        let mut first = bodies;
+        let end = first + objects.iter().filter(|&&(id, d, body, _)| body && d <= POSE_FAR && priority(id))
+            .take(PED_POSE[2].saturating_sub(first)).count();
+        let mut rest = end;
         for (rank, (id, d, body, kept)) in objects.into_iter().enumerate() {
             let was = old.remove(&Thing::Object(id));
             let pose = if body {
+                let next = if first < end && d <= POSE_FAR && priority(id) { &mut first } else { &mut rest };
+                *next += 1;
+                // Crossing the cutoff solely because another pose took our
+                // place must not buy an extra slot through the flicker guard.
+                let prior = was.as_ref().filter(|_| bodies >= PED_POSE[2]);
                 bodies += 1;
-                posed(was.as_ref(), bodies - 1, d, PED_POSE)
+                posed(prior, *next - 1, d, PED_POSE)
             } else {
                 None
             };
@@ -253,7 +272,7 @@ mod tests {
                 if d <= RELEVANT { near.push((id, d)); }
             }
             if baseline {
-                feed.rank_with_margin(now, near, Vec::new(), 0.);
+                feed.rank_with_margin(now, near, Vec::new(), 0., |_| false);
             } else {
                 feed.rank(now, near, Vec::new());
             }
@@ -405,6 +424,43 @@ mod tests {
         let mut feed = Feed::default();
         feed.rank(now, (0..40).map(|i| (i, 2.0)).collect(), peds(30));
         assert_eq!(posed(&mut feed), 0);
+    }
+
+    #[test]
+    fn a_priority_body_trades_pose_slots_without_moving_states() {
+        let now = Instant::now();
+        let mut objects: Vec<_> = (0..50).map(|id| (id, 1., true, false)).collect();
+        objects.extend([(50, 20., true, false), (51, POSE_FAR + 1., true, false), (52, 2., false, true)]);
+        let players = vec![(1, 2.), (2, 3.)];
+        let mut ordinary = Feed::default();
+        ordinary.rank(now, players.clone(), objects.clone());
+        let mut feed = Feed::default();
+        feed.rank_with_priority(now, players.clone(), objects.clone(), |_| false);
+        assert_eq!(feed.slots[&Thing::Object(50)].pose, None);
+        for (thing, was) in &ordinary.slots {
+            assert_eq!(feed.slots[thing].pose, was.pose);
+        }
+        feed.rank_with_priority(now + RANK_EVERY, players, objects.clone(), |id| id >= 50);
+        assert_eq!(feed.slots[&Thing::Object(50)].pose, Some(EACH));
+        assert_eq!(feed.slots[&Thing::Object(50)].state, STATE_OTHER);
+        for (thing, was) in &ordinary.slots {
+            let slot = &feed.slots[thing];
+            assert_eq!(slot.state, was.state);
+            if matches!(thing, Thing::Player(_) | Thing::Object(51 | 52)) {
+                assert_eq!(slot.pose, was.pose);
+            }
+        }
+        // Even a pedestrian that already had a slot must give it up.
+        for rate in [EACH, POSE_OTHER, POSE_EVERY_THIRD] {
+            let count = |f: &Feed| f.slots.values().filter(|s| s.pose == Some(rate)).count();
+            assert_eq!(count(&feed), count(&ordinary));
+        }
+        let mut full = Feed::default();
+        full.rank_with_priority(now, (0..40).map(|i| (i, 2.)).collect(), objects, |id| id == 50);
+        assert_eq!(full.slots[&Thing::Object(50)].pose, None);
+        let mut distant = Feed::default();
+        distant.rank_with_priority(now, vec![], vec![(50, POSE_NEAR + 1., true, false)], |_| true);
+        assert_eq!(distant.slots[&Thing::Object(50)].pose, Some(POSE_OTHER));
     }
 
     /// States of object `id` that come in ten seconds, sent `gaps` ms apart

@@ -38,8 +38,6 @@ fn sent_at(last: Option<Instant>, now: Instant, every: Duration) -> Instant {
 }
 const TAKE_EVERY: Duration = Duration::from_secs(1);
 const SPAWN_NOTICE: Duration = Duration::from_secs(8);
-const PARKED_INNER: f32 = 160.0;
-const PARKED_OUTER_SLOTS: usize = 8;
 
 fn parked_spawn_near(distance: Option<f32>) -> bool {
     distance.is_some_and(|d| (0.0..=larp_net::server::RELEVANT).contains(&d))
@@ -333,7 +331,7 @@ struct Local {
     doing: &'static str,
     /// A parked car (`crate::parked`): ours stays when the object goes.
     parked: bool,
-    // True only when we bound our own source native (not an inherited clone).
+    // The local game owns its original car or an inherited patrol released to it.
     parked_native: bool,
     /// Exact street vehicle originally belonging to this game (not a disposable clone).
     street_native:bool,
@@ -620,6 +618,51 @@ pub(crate) fn same_grant(id: u32, owner: u32, epoch: u32, car: Guid) -> bool {
         && l.granted_at.is_none())
 }
 
+// Both grants must still be the first transfer. A player can board before
+// their local copy appears, so check the network seats as well as the cabin.
+pub(crate) fn return_grants(view: &View, officer: u32, id: u32) -> Option<(&larp_net::NetObject, &larp_net::NetObject)> {
+    if view.patrol_returns.get(&officer) != Some(&id) { return None; }
+    let driver = view.objects.get(&officer)?;
+    let car = view.objects.get(&id)?;
+    if !crate::parked::inherited_parked(view, car) || car.owner_epoch != 1 || car.model == 0
+        || driver.kind != larp_net::ObjectKind::Ped || driver.owner_epoch != 1 || driver.owner != car.owner
+        || !larp_net::world::responder_model(driver.model)
+        || view.states.values().any(|(s, at)| at.elapsed() <= Duration::from_secs(2)
+            && s.seat_parent == id && s.flags & larp_net::flags::IN_VEHICLE != 0)
+    {
+        return None;
+    }
+    Some((driver, car))
+}
+
+// With no viewer left the server can drop both objects. Leave the local
+// vehicle with its driver when the removal arrives, including on disconnect.
+pub(crate) fn release_patrol(m: &Mod, view: &View, officer: u32, id: u32, ped: Guid, car: Guid) -> bool {
+    let Some((driver, net)) = return_grants(view, officer, id) else { return false };
+    if !grant_ready(net, car) || !world::exists(m, car) || world::model_of(m, car) != Some(net.model)
+        || !world::exists(m, ped) || world::model_of(m, ped) != Some(driver.model)
+        || crate::skin::is_own(ped) || puppets::is_puppet(ped)
+        || larp_mod_api::script::ped::is_ped_a_player(m, ped) != Some(false)
+        || !crate::parked::patrol_driver(m, car, ped)
+    {
+        return false;
+    }
+    let mut list = objects();
+    let Some(l) = list.by_id.get_mut(&id) else { return false };
+    if !l.parked || l.street_native || l.doing != "ours" || l.granted_at.is_some()
+        || (l.owner, l.owner_epoch) != (net.owner, net.owner_epoch)
+        || !matches!(l.slot, Slot::Have { guid, model } if guid == car && model == net.model)
+    {
+        return false;
+    }
+    if !l.parked_native {
+        l.parked_native = true;
+        drop(list);
+        world::release(m, car);
+    }
+    true
+}
+
 fn grant_matches(pos: Option<Vector3>, yaw: Option<f32>, at: Vector3, heading: f32) -> bool {
     pos.is_some_and(|p| p.distance(at) <= 0.75)
         && yaw.is_some_and(|y| ((y - heading + 180.).rem_euclid(360.) - 180.).abs() <= 2.)
@@ -853,6 +896,58 @@ const ROOM_AT_ONCE: usize = 4;
 const ROOM_EVERY: Duration = Duration::from_secs(1);
 const ROOM_HOLD: Duration = Duration::from_secs(30);
 
+// A police variant may use the same model as a taxi. Prefer a car at
+// the last driver's position, without assigning a seat or changing ownership.
+struct PatrolStop { owner: u32, model: u64, pos: [f32; 3] }
+
+impl PatrolStop {
+    fn recent(view: &View, now: Instant) -> Vec<Self> {
+        if view.mod_bits & larp_net::world::DISPATCH == 0 { return Vec::new(); }
+        let driving = larp_net::flags::DRIVER | larp_net::flags::IN_VEHICLE;
+        view.object_history.iter().filter_map(|(id, samples)| {
+            let (last, seen) = samples.back()?;
+            if last.vehicle != 0 || now.saturating_duration_since(*seen) > Duration::from_secs(2)
+                || !larp_net::world::responder_model(last.model) { return None; }
+            let o = view.objects.get(id)?;
+            if o.kind != larp_net::ObjectKind::Ped || o.model != last.model || o.owner_epoch != 0 { return None; }
+            let (driver, at) = samples.iter().rev().find(|(s, _)| s.vehicle != 0)?;
+            (driver.model == o.model && driver.seat == -1 && driver.flags & driving == driving
+                && (larp_net::world::dispatch_model(o.model) || larp_net::world::rescue_driver(o.model, driver.vehicle))
+                && now.saturating_duration_since(*at) <= Duration::from_secs(4))
+                .then_some(Self { owner: o.owner, model: driver.vehicle, pos: driver.pos })
+        }).collect()
+    }
+
+    fn matches(&self, owner: u32, model: u64, pos: [f32; 3]) -> bool {
+        self.owner == owner && self.model == model && (self.pos[0] - pos[0])
+            .hypot(self.pos[1] - pos[1]).hypot(self.pos[2] - pos[2]) <= 4.
+    }
+}
+
+#[test]
+fn patrol_queue_needs_the_recent_driver_not_just_a_shared_model() {
+    let now = Instant::now();
+    let mut view = View::default();
+    let model = 0xe0d227a44387b3e9;
+    let foot = PlayerState { model, health: 100, ..Default::default() };
+    let driver = PlayerState { vehicle: 77, seat: -1,
+        flags: larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER, ..foot };
+    let ped = larp_net::NetObject { auto_place: false, id: 8, owner: 2, kind: larp_net::ObjectKind::Ped,
+        model, pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None,
+        paint: None, owner_epoch: 0, looks: None };
+    view.objects.insert(8, ped);
+    view.object_history.insert(8, [(driver, now), (foot, now)].into());
+    assert!(PatrolStop::recent(&view, now).is_empty());
+    view.mod_bits = larp_net::world::DISPATCH;
+    let stops = PatrolStop::recent(&view, now);
+    assert_eq!(stops.len(), 1);
+    assert!(stops[0].matches(2, 77, [1.; 3]));
+    assert!(!stops[0].matches(3, 77, [1.; 3]));
+    assert!(!stops[0].matches(2, 99, [1.; 3]));
+    assert!(!stops[0].matches(2, 77, [0., 0., 6.]));
+    assert!(PatrolStop::recent(&view, now + Duration::from_secs(5)).is_empty());
+}
+
 /// Which copies make room: the farthest first, at most [`ROOM_AT_ONCE`].
 fn room_order(mut copies: Vec<(f32, u32)>) -> Vec<u32> {
     copies.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -881,7 +976,8 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
             return None;
         }
         let g = l.slot.guid()?;
-        if !puppets::car_is_clear(m, g) { return None; }
+        if view.parked_patrols.values().chain(view.patrol_returns.values()).any(|car| car == id)
+            || !puppets::car_is_clear(m, g) || !crate::parked::stationary_and_unoccupied(m, g) { return None; }
         let d = here.zip(game::coords(m, g)).map_or(f32::INFINITY, |(a, b)| a.distance(b));
         Some((d, *id))
     }).collect();
@@ -920,7 +1016,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     if !world::screen_faded_in(m) {
         return;
     }
-    crate::vehicle_looks::begin_frame();
+    if only.is_some() { crate::vehicle_looks::begin_frame(); }
     let began = Instant::now();
     let laps = std::cell::RefCell::new(Vec::new());
     let mut phases = [Duration::ZERO; 3];
@@ -949,7 +1045,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     let motion = crate::arrival::observer(here, Instant::now());
     let start = *objects().start.get_or_insert_with(Instant::now);
     let mut queue = Vec::new();
-    let mut outer_parked = 0;
+    let stops = PatrolStop::recent(view, began);
     {
         let locals = objects();
         for (id, net) in tick_vehicles(&view.objects, only) {
@@ -957,7 +1053,6 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             if !crate::story::free(m) && (!manual(net) || net.street.is_some() || net.claims_local_parked(me,view.street_session)) { continue; }
             let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none()
                 && !driven_by_owner(view, *id, net.owner);
-            let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
             let pos = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
             let distance = here.map(|at| at.distance(Vector3::new(pos[0], pos[1], pos[2])));
             let continuing = locals.by_id.get(id).is_some_and(|l| !matches!(l.slot, Slot::None));
@@ -967,13 +1062,16 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // Moored boats stay each game's own (parked.rs): an older
             // client's share of one is not copied here.
             if parked && net.owner != me && !continuing && crate::flight::floats(m, net.model) { continue; }
-            let outer = parked && net.owner != me && distance.is_some_and(|d| d > PARKED_INNER);
-            if outer && continuing { outer_parked += 1; }
-            let waiting = priority == 2 && net.owner != me && !continuing;
+            let patrol = parked && distance.is_some_and(|d| d <= 120.)
+                && (view.parked_patrols.values().any(|car| car == id)
+                    || view.patrol_returns.values().any(|car| car == id)
+                    || stops.iter().any(|stop| stop.matches(net.owner, net.model, pos)));
+            let priority = if manual(net) { 0 } else if !parked { 1 } else if patrol { 2 } else { 3 };
+            let waiting = parked && net.owner != me && !continuing;
             let rank = if waiting {
                 here.zip(distance).map(|(at, d)| crate::arrival::score(at, motion, pos, [0.; 3], d))
             } else { distance };
-            queue.push((priority, waiting, rank.unwrap_or(f32::INFINITY), id, net, outer && !continuing));
+            queue.push((priority, waiting, rank.unwrap_or(f32::INFINITY), id, net));
         }
     }
     queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1))
@@ -981,12 +1079,8 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     if only.is_none() { make_room(m, view, me, here); }
     phases[1] = began.elapsed();
     let queued = queue.len();
-    for (_, _, _, id, net, outer_new) in queue {
+    for (priority, _, _, id, net) in queue {
         let _lap = Lap { at: Instant::now(), id: *id, laps: &laps };
-        if outer_new {
-            if outer_parked >= PARKED_OUTER_SLOTS { continue; }
-            outer_parked += 1;
-        }
         let kept = objects().by_id.remove(id);
         if !crate::story::free(m) && kept.as_ref().and_then(|l| l.slot.guid())
             .is_some_and(|g| !crate::direct_car::for_slot(g,puppets::VehicleKey::Manual(*id))
@@ -1039,6 +1133,22 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
+        // Keep the exact copy through the driver's exit, even if the parked
+        // grant arrived a frame before its link. Never replace a live ticket.
+        if matches!(l.slot, Slot::None) && !view.parked_patrols.is_empty() {
+            match puppets::patrol_copy::promote(m, view, net) {
+                Ok(Some(slot)) => {
+                    l.slot = slot;
+                    l.away = false;
+                    l.room_until = None;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    objects().by_id.insert(*id, l);
+                    continue;
+                }
+            }
+        }
         // Taken by a driver, it is parked no more.
         l.parked = net.tag & larp_net::PARKED_TAG != 0;
         if (l.owner, l.owner_epoch) != (net.owner, net.owner_epoch) {
@@ -1113,7 +1223,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 continue;
             }
         }
-        let background = !manual(net) && net.street.is_none() && !owner_driving;
+        let queue = if manual(net) || net.street.is_some() || owner_driving { puppets::VehicleQueue::Foreground }
+            else if priority == 2 { puppets::VehicleQueue::Patrol }
+            else { puppets::VehicleQueue::Traffic };
         if matches!(l.slot, Slot::None) && l.room_until.is_some_and(|until| Instant::now() < until) {
             l.doing = "taken away to make room for a player's car";
             objects().by_id.insert(*id, l);
@@ -1125,7 +1237,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             && l.granted_at.is_none() && state.is_none() && matches!(l.slot, Slot::None)
         {
             if net.owner != me || l.blocked_until.is_some_and(|t| Instant::now() < t)
-                || !puppets::vehicle_turn_open(key, background) || !world::load_model(m, net.model)
+                || !puppets::vehicle_turn_open(key, queue) || !world::load_model(m, net.model)
             {
                 l.doing = "waiting for initial vehicle placement";
                 objects().by_id.insert(*id, l);
@@ -1145,7 +1257,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         } else { at };
         // Its spot is searched only when it may be asked for now
         // (puppets::vehicle_turn_open): drive_slot turns it away otherwise.
-        if matches!(l.slot, Slot::None) && crate::low_fps::span("car_gate", || puppets::vehicle_turn_open(key, background)) {
+        if matches!(l.slot, Slot::None) && crate::low_fps::span("car_gate", || puppets::vehicle_turn_open(key, queue)) {
             let now = Instant::now();
             let waiting = l.blocked_until.is_some_and(|until| now < until);
             if waiting || world::closest_vehicle(m, at, 2.5, 0).is_some_and(|g| {
@@ -1172,7 +1284,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if l.copied.far_tier.is_none() && let Some(car) = l.slot.guid() {
             crate::far_cars::forget(m, car);
         }
-        crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
+        crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, queue));
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
             if manual(net) && !l.bound
@@ -1187,7 +1299,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 spawn_event(m, *id, net.owner == me, if held { 3 } else { 2 }, net.model);
                 // Why it waits, to tell the budget from the game (counts only).
                 crate::stats::event(format!("ev=carspawn_why id={id} own={} slot={} turn={}", u8::from(net.owner == me),
-                    slot_name(l.slot), puppets::vehicle_turn_why(key, background)));
+                    slot_name(l.slot), puppets::vehicle_turn_why(key, queue)));
                 if net.owner == me {
                     crate::ui::notify(m, &if held { format!("SixM: local creation of car #{id} could not be confirmed.") }
                         else { format!("SixM: waiting for car #{id} to appear locally.") }, 5400);
@@ -1483,6 +1595,34 @@ pub fn report(view: Option<&View>) -> String {
 mod spawn_tests {
     use super::*;
     use larp_net::{NetObject, ObjectKind, PARKED_TAG};
+
+    #[test]
+    fn patrol_release_needs_the_same_two_grants_and_no_player_riding() {
+        let mut view = View::default();
+        view.id = Some(2);
+        view.mod_bits = larp_net::world::PATROL_RETURN;
+        let car = NetObject { auto_place: false, id: 8, kind: ObjectKind::Vehicle, tag: PARKED_TAG | 2,
+            owner: 2, model: 4, pos: [0.; 3], heading: 0., parked_source: Some((1, 0)),
+            street: None, paint_epoch: None, paint: None, owner_epoch: 1, looks: None };
+        let ped = NetObject { id: 5, kind: ObjectKind::Ped, tag: 1, model: 0xe0d227a44387b3e9,
+            parked_source: None, ..car.clone() };
+        view.objects.insert(8, car);
+        view.objects.insert(5, ped);
+        assert!(return_grants(&view, 5, 8).is_none());
+        view.patrol_returns.insert(5, 8);
+        assert!(return_grants(&view, 5, 8).is_some());
+        for id in [5, 8] {
+            view.objects.get_mut(&id).unwrap().owner_epoch = 2;
+            assert!(return_grants(&view, 5, 8).is_none());
+            view.objects.get_mut(&id).unwrap().owner_epoch = 1;
+            view.objects.get_mut(&id).unwrap().owner = 1;
+            assert!(return_grants(&view, 5, 8).is_none());
+            view.objects.get_mut(&id).unwrap().owner = 2;
+        }
+        let rider = PlayerState { seat_parent: 8, flags: larp_net::flags::IN_VEHICLE, ..Default::default() };
+        view.states.insert(3, (rider, Instant::now()));
+        assert!(return_grants(&view, 5, 8).is_none());
+    }
 
     /// States sent in ten seconds by a game drawing a frame every `frame`.
     fn sent_in_ten_seconds(frame: Duration) -> usize {

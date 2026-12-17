@@ -21,6 +21,11 @@ use larp_net::{Client, EntityRef, Impact, ObjectKind, PlayerState, View, flags};
 
 use crate::{puppets, world};
 
+mod dispatch;
+pub(crate) mod effects;
+mod returning;
+mod street;
+
 /// How often the leader looks for people to share, and a follower for its
 /// own people to clear.
 const SCAN_EVERY: Duration = Duration::from_millis(500);
@@ -130,10 +135,19 @@ pub fn running() -> Vec<(u32, Guid)> {
     with(|s| s.mine.iter().filter(|(_, x)| x.dead_since.is_none() && x.remove_requested.is_none()).map(|(id, x)| (*id, x.guid)).collect())
 }
 
+pub(crate) fn dispatch_on_foot(id: u32, g: Guid) -> bool {
+    with(|s| s.mine.get(&id).is_some_and(|x| x.dispatch && x.guid == g && !x.driving
+        && x.dead_since.is_none() && x.remove_requested.is_none()))
+}
+
 struct Mine {
     /// It was driving when last sent.
     driving: bool,
+    /// Admitted for our emergency response, independently of ambient ownership.
+    dispatch: bool,
+    trip: Option<returning::Trip>,
     guid: Guid,
+    fired: Option<effects::Shot>,
     last_sent: Option<Instant>,
     dead_since: Option<Instant>,
     /// Keep the GUID claimed until the server removes or transfers this ID.
@@ -151,13 +165,25 @@ impl Mine {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pending {
+    guid: Guid,
+    since: Instant,
+    model: u64,
+    pos: [f32; 3],
+    dispatch: bool,
+}
+
 #[derive(Default)]
 struct Npcs {
     next_tag: u32,
     /// Shares asked for, by tag: the ped and when.
-    pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
+    pending: HashMap<u32, Pending>,
     /// Our shared NPCs, by object id.
     mine: BTreeMap<u32, Mine>,
+    /// Once removal is requested, a late live sample must not reverse it.
+    rejected: BTreeMap<u32, u32>,
+    recent: dispatch::Recent,
     scanned: Option<Instant>,
     seq: u32,
     start: Option<Instant>,
@@ -166,6 +192,7 @@ struct Npcs {
     taken: u32,
     shared: u32,
     coverage: Option<Coverage>,
+    local_walkers: street::Scan,
     vehicle_source: Option<u32>,
     last_coverage_report: Option<Instant>,
     /// Empty cars moving near us, and when they were last looked at.
@@ -189,11 +216,22 @@ pub fn is_shared(g: Guid) -> bool {
 
 impl Npcs {
     fn is_shared(&self, g: Guid) -> bool {
-        self.mine.values().any(|m| m.guid == g) || self.pending.values().any(|(p, ..)| *p == g)
+        self.mine.values().any(|m| m.guid == g) || self.pending.values().any(|p| p.guid == g)
     }
 
     fn refresh_owned(&mut self, ours: &[(u32, u32)]) {
         self.mine.retain(|id, _| ours.iter().any(|(o, _)| o == id));
+        self.rejected.retain(|id, _| ours.iter().any(|(o, _)| o == id));
+    }
+
+    fn rejected_handoff(&self, id: u32, epoch: u32) -> bool {
+        self.rejected.get(&id) == Some(&epoch)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        // A refused share has no answer. Keep its claim through the full
+        // pending window, including a refused dispatch duplicate.
+        self.pending.retain(|_, p| now.saturating_duration_since(p.since) < PENDING_WAIT);
     }
 }
 
@@ -396,7 +434,7 @@ fn delete_ambient(m: &Mod, g: Guid) {
     puppets::retire(m, g);
 }
 
-fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
+fn state_of(m: &Mod, g: Guid, seq: u32, time: u32, response_bits: u32, trip: Option<returning::Trip>) -> Option<PlayerState> {
     let c = game::coords(m, g)?;
     let v = world::velocity(m, g);
     let mut f = world::move_flags(m, g);
@@ -432,12 +470,23 @@ fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
         s.speed = world::speed(m, car);
         s.velocity = [v.x, v.y, v.z];
         s.vehicle = world::model_of(m, car)?;
+        // Use the handle from this sample. An earlier lookup can miss
+        // the seat between the door opening and the driver sitting down.
+        if let Some(trip) = trip {
+            s.seat_parent = trip.parent(Some(car))?;
+        }
         s.flags = flags::IN_VEHICLE | flags::DRIVER | flags::ENGINE | (s.flags & flags::DEAD);
         s.seat = -1;
+        if response_bits != 0 && (larp_net::world::dispatch_model(s.model)
+            || dispatch::rescue(response_bits, s.model, s.vehicle)) {
+            s.lights = crate::vehicle_lights::sample_local(m, car, Some(g), Instant::now());
+        }
         s.aim = crate::low_fps::span("npc_damage", || crate::damage::of(m, car));
         if let Some(r) = world::rotation(m, car) {
             (s.pitch, s.roll) = (r.x, r.y);
         }
+    } else if trip.is_some_and(|route| route.driving) {
+        return None;
     }
     Some(s)
 }
@@ -452,6 +501,22 @@ pub fn authority(players: &[(u32, [f32; 3])], at: [f32; 3]) -> Option<u32> {
         .map(|(id, _)| *id)
         .min()
         .or_else(|| players.iter().min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))).map(|(id, _)| *id))
+}
+
+// An assignment names the game responsible for new street life. Existing
+// objects keep their own IDs and owners through a change of source.
+fn local_source(me: u32, here: Vector3, assigned: Option<u32>, sample: Option<(Vector3, Duration)>) -> Option<(u32, Vector3)> {
+    let id = assigned?;
+    if id == me { return Some((me, here)); }
+    let (at, age) = sample?;
+    (age <= REPLICA_MAX_AGE && here.distance(at) < larp_net::world::LOCAL_LEAVE
+        && (here.z - at.z).abs() < 6.0).then_some((id, at))
+}
+
+fn source_at(players: &[(u32, [f32; 3])], sources: &[(u32, [f32; 3])], at: Vector3) -> Option<u32> {
+    let pos = [at.x, at.y, at.z];
+    larp_net::world::local_population_owner(pos, sources.iter().copied())
+        .or_else(|| authority(players, pos))
 }
 
 /// A car of ours this close (m) to another game's is the same spot taken
@@ -628,6 +693,8 @@ fn moving_scan_keeps_the_original_boundary() {
 pub fn tick(m: &Mod, client: &Client, view: &View) {
     if !crate::story::free(m) { return; }
     let Some(me) = view.id else { return };
+    let alive = !crate::combat::dead();
+    if !alive { with(|s| s.recent.refresh(None, Instant::now())); }
     if !world::screen_faded_in(m) {
         return;
     }
@@ -640,32 +707,45 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // A race without traffic, or a server without ambient life, shares none
     // of this game's street life: it is cleared there, not shown.
     let quiet = crate::race::no_street_life(view.world_now().map(|w| w.ambient), !crate::story::active(m));
-    let together = !quiet && (view.population_leader.is_some() || view.population_followers > 0);
+    let together = !quiet && (view.population_source.is_some() || view.population_leader.is_some() || view.population_followers > 0);
+    let pursuit = dispatch::enabled(view.mod_bits, quiet, crate::race::current_lock().is_some())
+        && view.world_now().is_some_and(|w| w.ambient && w.people.is_none_or(|d| d.value() > 0.));
     let now = Instant::now();
     let mut players: Vec<(u32, [f32; 3])> = view.states.iter()
         .filter(|(id, (_, at))| **id != me && now.saturating_duration_since(*at) <= OBSERVER_GRACE)
         .map(|(id, (s, _))| (*id, s.pos))
         .collect();
     players.push((me, [here.x, here.y, here.z]));
-    let assigned = view.population_leader.filter(|_| {
-        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
-    });
-    let source_pose = assigned.and_then(|id| view.states.get(&id)).map(|(state, received)| {
+    let local = view.population_source.filter(|_| together);
+    // A local source can itself follow someone in the wider streaming group.
+    // In that case it must still generate traffic on its own street.
+    let remote = local.or(view.population_leader).filter(|id| *id != me);
+    let pose = remote.and_then(|id| view.states.get(&id)).map(|(state, received)| {
         let [x, y, z] = state.pos;
         (Vector3::new(x, y, z), now.saturating_duration_since(*received))
     });
+    let source = local_source(me, here, local, pose);
+    let assigned = remote.filter(|_| {
+        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
+    });
+    let source_pose = pose.filter(|(at, _)| local.is_none() || (here.z - at.z).abs() < 6.0);
     let sample = source_pose.map(|(at, age)| (here.distance(at), age));
-    let leader = vehicle_source(None, assigned, sample);
+    // The server already applies the two distance thresholds. Applying
+    // the older 85 m threshold again would restart local traffic too early.
+    let chosen = assigned.filter(|id| source.is_some_and(|(owner, _)| owner == *id));
+    let leader = chosen.or_else(|| vehicle_source(None, assigned, sample));
     let (traffic_source, old_source, foot) = with(|s| {
         let old_source = s.vehicle_source;
-        s.vehicle_source = vehicle_source(old_source, assigned, sample);
+        s.vehicle_source = chosen.or_else(|| vehicle_source(old_source, assigned, sample));
         let foot = s.coverage.as_ref().is_some_and(|c| c.usable(now, here, leader) && c.foot(now));
         (s.vehicle_source, old_source, foot)
     });
     // With copies waiting for room, the gap they leave is not the game's to
     // fill: its own people would take that room.
     let short = leader.is_some() && crate::crashfix::people_short();
-    let foot = foot || short;
+    // A fresh assignment stops a second generator while the shared
+    // crowd loads. Removing a local walker needs separate evidence.
+    let foot = street::suppress(chosen, foot, short);
     let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
@@ -682,29 +762,72 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let object=&view.objects[id];
         let known=puppets::known_npc(*id);
         let pending=with(|s|s.pending.get(tag).copied());
-        let candidate=pending.filter(|(_,_,model,pos)|puppets::ped_identity::original_share(*tag,known,*model,*pos,object.model,object.pos));
-        if let Some((guid,_,_,_))=candidate {
+        let leaving = dispatch::leaving(view.mod_bits, object.owner_epoch, object.model)
+            || (object.owner_epoch != 0 && dispatch::rescue_handoff(view, *id, object.model));
+        let candidate=pending.filter(|p|!leaving && puppets::ped_identity::original_share(*tag,known,p.model,p.pos,object.model,object.pos));
+        if let Some(Pending { guid, dispatch, .. })=candidate {
             // Object id + source appearance, not a reused tag or recycled local handle.
             let Some(actual)=world::model_of(m,guid) else {continue};
             if actual==0 {continue}
             if actual!=object.model { client.remove_object(*id); continue; }
             with(|s|s.pending.remove(tag));
-            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
+            with(|s| s.mine.insert(*id, Mine { driving: false, dispatch, trip: None, guid, fired: None, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
             continue;
+        }
+        // A transfer can overtake a pending spawn. Never give a task to a
+        // recycled handle or the local player in place of the old copy.
+        let mut patrol_car = None;
+        if leaving && with(|s| s.rejected_handoff(*id, object.owner_epoch)) {
+            client.remove_object(*id);
+            continue;
+        }
+        if leaving && let Some(g) = puppets::clone_of(*id) {
+            let promotion = if g == player || crate::skin::is_own(g) || world::model_of(m, g) != Some(object.model)
+                || !dispatch::live_handoff(view, *id, object.model, now) {
+                dispatch::Promotion::Remove
+            } else {
+                dispatch::promotion(puppets::npc_dying(*id), world::health(m, g), world::task_block(m, g))
+            };
+            // Until it can take a task, leave the copy bound so this loop
+            // can retry next frame without losing the officer or the car.
+            match promotion {
+                dispatch::Promotion::Remove => {
+                    with(|s| s.rejected.insert(*id, object.owner_epoch));
+                    client.remove_object(*id);
+                    continue;
+                }
+                dispatch::Promotion::Wait => continue,
+                dispatch::Promotion::Ready => {}
+            }
+            patrol_car = world::vehicle_of(m, g);
+            if let Some(car) = patrol_car && crate::objects::is_object(car)
+                && !crate::objects::object_id_for_vehicle(car).is_some_and(|oid| {
+                    view.objects.get(&oid).is_some_and(|n| n.owner == me && crate::objects::grant_ready(n, car))
+                }) {
+                continue;
+            }
+            let seat = patrol_car.and_then(|car| world::seat_occupant(m, car, -1));
+            if !dispatch::seat_ready(g, game::in_any_vehicle(m, g), patrol_car.is_some(), seat) {
+                continue;
+            }
         }
         // Handed to us (its owner left): our clone is the real one now.
         let (ped, made) = puppets::take_npc(m, *id);
         let clone = ped.filter(|&guid| world::exists(m, guid));
         match (handed(clone.is_some(), HANDOVER.load(Ordering::Relaxed)), clone) {
             (Handed::Keep, Some(guid)) => {
+                // End the old pursuit, but let the game react to new events.
                 world::block_events(m, guid, false);
                 world::end_tasks(m, guid);
-                match world::vehicle_of(m, guid) {
-                    Some(car) => drive_on(m, guid, car),
-                    None => {
-                        m.call(n::TASK_WANDER_STANDARD, &Args::new().guid(guid).float(10.0).int(10));
-                    }
-                }
+                let trip = if let Some(car) = if leaving { patrol_car } else { world::vehicle_of(m, guid) } {
+                    drive_on(m, guid, car);
+                    None
+                } else if leaving && pursuit && let Some(&car) = view.patrol_returns.get(id) {
+                    returning::Trip::new(car, now).tick(m, view, *id, guid, now)
+                } else {
+                    wander(m, guid);
+                    None
+                };
                 // The game's own again, as its other traffic, which it takes
                 // away itself. Kept a script's, they stayed for good once
                 // nobody was near: 100 such cars, and no other player's car
@@ -714,7 +837,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 }
                 world::release(m, guid);
                 with(|s| {
-                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
+                    s.mine.insert(*id, Mine { driving: false, dispatch: false, trip, guid, fired: None, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
                     s.taken += 1;
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));
@@ -728,18 +851,24 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         }
     }
     // Ours no more (the server took it away): forget it.
-    with(|s| s.refresh_owned(&ours));
-    with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
+    with(|s| {
+        s.refresh_owned(&ours);
+        s.expire(now);
+        s.recent.refresh((pursuit && alive).then_some(player), now);
+    });
 
     let start = with(|s| *s.start.get_or_insert(now));
-    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested)).collect());
+    let scan = with(|s| s.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY));
+    let full = scan && pursuit && together && with(|s| s.can_make_room());
+    let mut spare = dispatch::Spare::default();
+    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested, x.dispatch, x.trip)).collect());
     let request_remove = |id| {
         if with(|s| s.mine.get_mut(&id).is_some_and(|mine| mine.ask_remove(now))) {
             client.remove_object(id);
         }
     };
-    for (id, g, last_sent, dead_since, removing) in mine {
-        if removing.is_some() {
+    for (id, g, last_sent, dead_since, removing, dispatch, mut trip) in mine {
+        if removing.is_some() || (dispatch && !pursuit) {
             request_remove(id);
             continue;
         }
@@ -747,7 +876,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             Some(false) => {
                 // Gone without us: our game culled it. Alive, someone who
                 // still sees it may keep it (the server decides).
-                if HANDOVER.load(Ordering::Relaxed) && dead_since.is_none()
+                if !dispatch && HANDOVER.load(Ordering::Relaxed) && dead_since.is_none()
                     && with(|s| s.mine.get_mut(&id).is_some_and(|mine| mine.ask_remove(now)))
                 {
                     client.culled_object(id);
@@ -765,16 +894,56 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let unwanted = no_observer(at, view.states.iter().filter(|(id, _)| **id != me).map(|(_, (s, seen))| {
             (s.pos, now.saturating_duration_since(*seen))
         }));
-        let dead = world::is_dead(m, g);
+        let dead = world::is_dead(m, g) || (dispatch && dead_since.is_some());
         let stale = dead && dead_since.is_some_and(|t| t.elapsed() > DEAD_KEEP);
         let car = crate::low_fps::span("npc_vehicle", || world::vehicle_of(m, g));
+        // The pursuit can wind down after the last star clears. Keep the
+        // same object through that transition while both games still see it.
+        if dispatch {
+            if g == player || crate::skin::is_own(g) {
+                request_remove(id);
+                continue;
+            }
+            // A missing handle while the game still reports a seated driver
+            // must get the same grace at approach range as at walking range.
+            if !dispatch::native(m, view, player, g, view.objects[&id].model, car) {
+                if !dispatch::between_seats(m, g, car, last_sent) { request_remove(id); }
+                continue;
+            }
+            if !dispatch::nearby(view, here, at, now, car.is_some()) {
+                request_remove(id);
+                continue;
+            }
+        }
         // In a car it is shared only as its driver, with traffic on.
         let riding = car.is_some_and(|c| !traffic() || crate::low_fps::span("npc_seat", || world::ped_in_seat(m, c, -1)).is_some_and(|d| d != g));
         // Distance-based migration belongs to the server. Removing an NPC
         // earlier here would also remove it for an observer right beside it.
-        if unwanted || stale || riding || quiet {
+        // Keep the driver registered until the walk to the door is over,
+        // even if we are the only player left here.
+        // A driver can publish every 50 ms, so never require a longer gap.
+        if trip.is_some() && last_sent.is_none_or(|t| now.saturating_duration_since(t) >= SEND_CAR_EVERY) {
+            trip = trip.filter(|_| !dead && pursuit && !riding)
+                .and_then(|route| route.tick(m, view, id, g, now));
+            with(|s| if let Some(x) = s.mine.get_mut(&id) { x.trip = trip; });
+        }
+        let parent = trip.and_then(|route| route.parent(car));
+        if unwanted && let (Some(car), Some(parent)) = (car, parent)
+            && trip.is_some_and(|route| route.driving)
+            && crate::objects::release_patrol(m, view, id, parent, g, car) {
+            request_remove(id);
+            client.remove_object(parent);
+            continue;
+        }
+        if (unwanted && (trip.is_none() || dead)) || stale || riding || quiet {
             request_remove(id);
             continue;
+        }
+        if full && !dispatch && !dead && dead_since.is_none() && car.is_none()
+            && last_sent.is_some_and(|t| now.saturating_duration_since(t) <= REPLICA_MAX_AGE)
+            && !larp_net::world::dispatch_model(view.objects[&id].model)
+        {
+            spare.consider(id, g, at, &players);
         }
         if dead && dead_since.is_none() {
             with(|s| s.mine.get_mut(&id).map(|x| x.dead_since = Some(now)));
@@ -784,14 +953,23 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             Some(_) => SEND_CAR_EVERY,
             None => SEND_EVERY,
         };
-        with(|s| s.mine.get_mut(&id).map(|x| x.driving = car.is_some()));
+        let object = &view.objects[&id];
+        let original = pursuit && view.mod_bits & larp_net::world::DISPATCH_HANDOFF != 0 && object.owner_epoch == 0;
+        let officer = original && larp_net::world::dispatch_model(object.model);
+        let rescue = original && dispatch && larp_net::world::rescue_model(object.model);
+        let on_foot = officer && !dead && car.is_none();
+        let fired = (on_foot && world::shooting(m, g)).then(|| effects::shot(m, g, at, now));
+        with(|s| if let Some(x) = s.mine.get_mut(&id) {
+            x.driving = car.is_some();
+            if !on_foot || fired.is_some() { x.fired = fired; }
+        });
         if view.vehicle_looks
             && let Some(car) = car
             && let Some(car_model) = world::model_of(m, car)
             && let Some(mut sender) = with(|s| s.mine.get_mut(&id).map(|x| std::mem::take(&mut x.looks_sender)))
         {
             let baseline = view.objects.get(&id).and_then(|o| o.looks.as_ref());
-            crate::low_fps::span("npc_looks", || crate::vehicle_looks::drive_local(m, client, &mut sender, id, car, car_model, baseline, false));
+            crate::low_fps::span("npc_looks", || crate::vehicle_looks::drive_local(m, client, &mut sender, id, car, car_model, baseline, (officer || rescue) && !dead));
             with(|s| s.mine.get_mut(&id).map(|x| x.looks_sender = sender));
         }
         if last_sent.is_none_or(|t| t.elapsed() >= every) {
@@ -799,36 +977,86 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 s.seq = s.seq.wrapping_add(1);
                 s.seq
             });
-            if let Some(state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, crate::net::sample_clock())) {
+            let response_bits = if pursuit { view.mod_bits } else { 0 };
+            if let Some(mut state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, crate::net::sample_clock(), response_bits, trip)) {
+                if dispatch && !dispatch::sample_matches(car.is_some(), &state) { continue; }
+                if rescue && (state.model != object.model || (state.vehicle != 0 && !dispatch::rescue(response_bits, state.model, state.vehicle))) { continue; }
+                if dispatch && dead { state.flags |= flags::DEAD; }
+                if (officer || rescue) && state.model == object.model {
+                    if let Some(vehicle) = car.filter(|_| state.vehicle != 0 && state.health > 0 && state.flags & flags::DEAD == 0) {
+                        crate::parked::note_dispatch_car(vehicle, state.vehicle, state.pos, now);
+                    }
+                    if officer {
+                        // Keep the native target lookup outside the registry lock.
+                        let pending = with(|s| s.mine.get_mut(&id).and_then(|x| x.fired.take()));
+                        effects::publish(pending, now, &mut state, |s| effects::tracking(m, g, s));
+                    }
+                }
                 crate::low_fps::span("npc_send", || client.send_object_state(id, state));
+            } else if dispatch {
+                // A failed seat read is not a new sample. Keep the existing
+                // grace measured from the last state we actually sent.
+                continue;
             }
             with(|s| s.mine.get_mut(&id).map(|x| x.last_sent = Some(now)));
         }
     }
 
-    if with(|s| s.scanned.is_some_and(|t| t.elapsed() < SCAN_EVERY)) {
+    if !scan {
         return;
     }
     with(|s| s.scanned = Some(now));
+    // Distinguish a missing driver sample from a car waiting on this PC.
+    // Log counts only, and only while a pursuit is being shared.
+    if pursuit && together {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2)) {
+            *last = Some(now);
+            drop(last);
+            if let Some(line) = dispatch_report(view, false) {
+                let event = format!("ev={line}");
+                m.log(&event);
+                crate::stats::event(event);
+            }
+        }
+    }
     // A third of the way between spots further each look.
     let turn = (start.elapsed().as_secs() % 3) as f32 / 3.0;
-    let ours_at = |c: Vector3| authority(&players, [c.x, c.y, c.z]) == Some(me);
+    let mut streets = Vec::new();
+    if let Some((id, p)) = source {
+        streets.push((id, [p.x, p.y, p.z]));
+        for &other in &view.population_adjacent {
+            if let Some((s, seen)) = view.states.get(&other)
+                && now.saturating_duration_since(*seen) <= REPLICA_MAX_AGE {
+                streets.push((other, s.pos));
+            }
+        }
+    }
+    let ours_at = |c: Vector3| source_at(&players, &streets, c) == Some(me);
     let seen_by_others = |c: Vector3| players.iter().any(|(p, q)| *p != me && (q[0] - c.x).hypot(q[1] - c.y) < SEEN);
     let replicas = if together && clearing() {
         realized_population(m, view, now)
     } else { RealizedPopulation::default() };
     let (expected, ready) = traffic_source.map_or(([0; LANES], [0; LANES]), |id| leader_coverage(m, view, &replicas, id, here, now));
     let next = with(|s| Coverage::next(s.coverage.as_ref(), now, here, leader, expected, ready));
-    let new_lanes = [next.foot(now) || short, lanes[MOVING], lanes[PARKED]];
+    let verified = source.filter(|(id, _)| chosen == Some(*id)
+        && street::complete(&next, now, expected[FOOT], ready[FOOT])
+        && crate::race::current_lock().is_none()
+        && world::health(m, player).is_some_and(|hp| hp > 0));
+    let new_lanes = [street::suppress(chosen, next.foot(now), short), lanes[MOVING], lanes[PARKED]];
     if new_lanes != lanes || old_source != traffic_source || (traffic_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
         with(|s| s.last_coverage_report = Some(now));
-        let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b}",
+        let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b} street={}",
             ready[FOOT], expected[FOOT], ready[MOVING], expected[MOVING], ready[PARKED], expected[PARKED],
-            u8::from(new_lanes[FOOT]) | (u8::from(new_lanes[MOVING]) << 1) | (u8::from(new_lanes[PARKED]) << 2));
+            u8::from(new_lanes[FOOT]) | (u8::from(new_lanes[MOVING]) << 1) | (u8::from(new_lanes[PARKED]) << 2), chosen.is_some());
         m.log(&status);
         if crate::crash::enabled() { client.emit("sixm:stats", vec![status.into()]); }
     }
-    with(|s| s.coverage = Some(next));
+    let previous = with(|s| {
+        s.coverage = Some(next);
+        std::mem::take(&mut s.local_walkers)
+    });
     // The extra grace prevents new local traffic, but never authorizes
     // cleanup using an old position.
     let vehicle_leader_at = source_pose.filter(|(_, age)| *age <= REPLICA_MAX_AGE).map(|(at, _)| at);
@@ -837,12 +1065,32 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
     crate::parked::scan(m, client, view, together, quiet, &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot);
+    let wanted = (pursuit && alive)
+        .then(|| larp_mod_api::script::player::get_player_wanted_level(m, player)).flatten();
     if !together {
+        if matches!(wanted, Some(1..=6)) {
+            dispatch::remember(m, view, player, here, turn, now);
+        }
         return;
     }
+    // An officer can use the whole shared budget. If it's already full,
+    // withdraw one distant walker's network object and leave its ped alone.
+    // Only the server's acknowledgement frees the slot for the next scan.
+    let mut room_for_officer = |at| {
+        if with(|s| s.has_room()) { return true; }
+        if let Some((id, g)) = spare.take_for(here.distance(at))
+            && with(|s| s.can_make_room())
+            && dispatch::native(m, view, player, g, view.objects[&id].model, None)
+        {
+            request_remove(id);
+        }
+        false
+    };
     // People on foot.
+    let mut walkers = street::Scan::default();
     let mut cleared = 0;
     let mut new_foot = 0;
+    let mut candidates = Vec::new();
     for g in crate::low_fps::span("npc_scan", || people_around(m, here, turn)) {
         if !ambient(m, g, player) {
             continue;
@@ -852,48 +1100,79 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if puppets::pending_player_ped(g, model, c) {
             continue;
         }
-        if !ours_at(c) {
-            // Never retire an actor for an unfulfilled remote spawn.
-            if cleared < CLEAR_MOST && clearing() && near_replica(&replicas.foot, model, c, 1.8) {
+        let officer = pursuit && larp_net::world::dispatch_model(model);
+        if officer && (!dispatch::can_request(alive, c.distance(here), false) || !dispatch::native(m, view, player, g, model, None)) { continue; }
+        // Officers first, then walkers closest to another viewer.
+        let rank = if officer { c.distance(here) } else if local == Some(me) {
+            101. + street::priority(&players, me, c)
+        } else { f32::INFINITY };
+        candidates.push((rank, g, model, c, officer));
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, g, model, c, officer) in candidates {
+        let special = officer && dispatch::priority(view, wanted, g, model, here, c, now, None);
+        if !special && !ours_at(c) {
+            let replaced = || near_replica(&replicas.foot, model, c, 1.8);
+            if !officer && cleared < CLEAR_MOST && clearing() && (if local.is_none() { replaced() } else {
+                verified.is_some_and(|(id, at)| in_authoritative_vehicle_scope(here, at, c)
+                    && (at.z - c.z).abs() < 6. && source_at(&players, &streets, c) == Some(id)
+                    && walkers.removable(&previous, m, id, g, model, now))
+            }) {
                 delete_ambient(m, g);
                 with(|s| s.cleared += 1);
                 cleared += 1;
             }
             continue;
         }
-        let most = if traffic() { MAX_ALL - MAX_TRAFFIC } else { MAX_SHARED };
-        let full = with(|s| s.mine.values().filter(|x| !x.driving).count() + s.pending.len()) >= most;
         if !seen_by_others(c) || c.distance(here) > share_radius() || world::is_dead(m, g) {
             continue;
         }
-        if full || new_foot >= MAX_NEW_FOOT_PER_SCAN {
+        let most = if traffic() { MAX_ALL - MAX_TRAFFIC } else { MAX_SHARED };
+        if special {
+            if !room_for_officer(c) { continue; }
+        } else if new_foot >= MAX_NEW_FOOT_PER_SCAN || with(|s| s.mine.len() + s.pending.len() >= MAX_ALL
+            || s.mine.values().filter(|x| !x.driving).count() + s.pending.len() >= most) {
             // The replication budget is not a reason to clear local scenery.
             continue;
         }
-        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
-        new_foot += 1;
+        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now, special);
+        if !special { new_foot += 1; }
     }
+    with(|s| s.local_walkers = walkers);
     if !traffic() {
         return;
     }
-    // Cars with a driver (empty ones are `parked`'s).
-    let mut cars: Vec<(f32, Guid, Vector3)> = crate::pool::vehicles().unwrap_or_default().into_iter().filter_map(|car| game::coords(m, car).map(|c| (c.distance(here), car, c)))
-        // Same exclusion (including unordered distances), before the stable sort.
-        .filter(|(far, _, _)| in_scan(*far)).collect();
-    // Nearest first: what the caps leave out is the farthest.
-    cars.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut cleared = 0;
-    let mut new_moving = 0;
-    for (_, car, c) in cars {
+    // Validate before ranking so a fire truck or ambulance gets priority
+    // only with its own crew at the wheel. Empty cars belong to parked.
+    let mut cars = Vec::new();
+    for car in crate::pool::vehicles().unwrap_or_default() {
+        let Some(c) = game::coords(m, car) else { continue };
+        let far = c.distance(here);
+        if !in_scan(far) { continue; }
         let Some(driver) = traffic_driver(m, car, player).filter(|&d| !is_shared(d)) else { continue };
         let Some(model) = world::model_of(m, driver) else { continue };
         if game::coords(m, driver).is_some_and(|at| puppets::pending_player_ped(driver, model, at)) {
             continue;
         }
-        let duplicate = world::model_of(m, car).is_some_and(|model| near_replica(&replicas.cars, model, c, SAME_SPOT));
+        let vehicle = world::model_of(m, car);
+        let responder = pursuit && (larp_net::world::dispatch_model(model)
+            || vehicle.is_some_and(|v| dispatch::rescue(view.mod_bits, model, v)));
+        if responder && (vehicle.is_none()
+            || !dispatch::can_request(alive, far, view.mod_bits & larp_net::world::PATROL_APPROACH != 0)
+            || !dispatch::native(m, view, player, driver, model, Some(car))) { continue; }
+        let special = responder && dispatch::priority(view, wanted, driver, model, here, c, now, vehicle);
+        cars.push((special, far, car, c, driver, model, vehicle, responder));
+    }
+    cars.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut cleared = 0;
+    let mut new_moving = 0;
+    for (special, _, car, c, driver, model, vehicle, responder) in cars {
+        if is_shared(driver) { continue; }
+        let duplicate = vehicle.is_some_and(|v| near_replica(&replicas.cars, v, c, SAME_SPOT));
         let strict_follower = shared_vehicle_spot(c);
         let ours = ours_at(c);
-        if strict_follower || !ours {
+        if !special && (strict_follower || !ours) {
+            if responder { continue; }
             // Do not clear a native traffic group with unresolved seats,
             // passengers, or a vehicle that the local player has used.
             let verified_native = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(driver))
@@ -918,18 +1197,20 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if !seen_by_others(c) || world::is_dead(m, driver) {
             continue;
         }
-        if driving >= MAX_TRAFFIC || all >= MAX_ALL || new_moving >= MAX_NEW_MOVING_PER_SCAN {
+        if special {
+            if !room_for_officer(c) { continue; }
+        } else if driving >= MAX_TRAFFIC || all >= MAX_ALL || new_moving >= MAX_NEW_MOVING_PER_SCAN {
             continue;
         }
-        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
-        new_moving += 1;
+        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now, special);
+        if !special { new_moving += 1; }
     }
 }
 
-fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
+fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant, dispatch: bool) {
     let tag = with(|s| {
         s.next_tag = s.next_tag.wrapping_add(1).max(1);
-        s.pending.insert(s.next_tag, (g, now, model, [c.x,c.y,c.z]));
+        s.pending.insert(s.next_tag, Pending { guid: g, since: now, model, pos: [c.x,c.y,c.z], dispatch });
         s.shared += 1;
         s.next_tag
     });
@@ -1079,9 +1360,15 @@ pub fn traffic_report(m: &Mod) -> String {
         band(bands[0], "under 100 m"), band(bands[1], "100-250 m"), band(bands[2], "beyond"), drivers, with(|s| s.ghosts_gone))
 }
 
+fn wander(m: &Mod, ped: Guid) {
+    if m.call(n::TASK_WANDER_STANDARD, &Args::new().guid(ped).float(10.0).int(10)).is_none() {
+        m.log("ev=npc_handoff task=wander result=unavailable");
+    }
+}
+
 /// Lets a driver handed to us carry on down the road.
-fn drive_on(m: &Mod, driver: Guid, car: Guid) {
-    m.call(n::TASK_VEHICLE_DRIVE_WANDER, &Args::new().guid(driver).guid(car).float(12.0).int(786_603).int(0));
+fn drive_on(m: &Mod, driver: Guid, car: Guid) -> bool {
+    m.call(n::TASK_VEHICLE_DRIVE_WANDER, &Args::new().guid(driver).guid(car).float(12.0).int(786_603).int(0)).is_some()
 }
 
 /// An impact on one of our NPCs (from player `from`, whose puppet here is
@@ -1098,11 +1385,51 @@ pub fn apply(m: &Mod, impact: &Impact, source: Option<Guid>) -> bool {
     true
 }
 
+fn dispatch_report(view: &View, always: bool) -> Option<String> {
+    let remote = || view.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) != view.id);
+    // An object announcement, a live state and a bound body are separate
+    // milestones. Take the puppet snapshot before locking our own registry.
+    let bound = puppets::bound_npc_guids();
+    let now = Instant::now();
+    let (mut announced, mut received, mut bodies, mut drivers, mut cars) = (0, 0, 0, 0, 0);
+    let (mut poses, mut applied, mut sirens, mut looks) = (0, 0, 0, 0);
+    for o in remote().filter(|o| larp_net::world::dispatch_model(o.model) || dispatch::rescue_handoff(view, o.id, o.model)) {
+        announced += 1;
+        let Some((state, seen)) = view.object_states.get(&o.id) else { continue };
+        if now.saturating_duration_since(*seen) > REPLICA_MAX_AGE { continue; }
+        received += 1;
+        let body = bound.iter().find(|(id, _, _)| *id == o.id);
+        if view.object_poses.get(&o.id).is_some_and(|(_, _, at)|
+            now.saturating_duration_since(*at) <= Duration::from_millis(500)) { poses += 1; }
+        if let Some((_, g, _)) = body {
+            bodies += 1;
+            if crate::pose::npc_assigned(o.id, *g) { applied += 1; }
+        }
+        if state.vehicle != 0 {
+            drivers += 1;
+            if state.lights.is_some_and(|l| l.siren > 0) { sirens += 1; }
+            if o.looks.as_ref().is_some_and(|l| l.model == state.vehicle) { looks += 1; }
+            if body.is_some_and(|(_, _, car)| car.is_some()) || puppets::bound_npc_car(o.id)
+                || (state.seat_parent != 0 && crate::objects::seat_vehicle(state.seat_parent).is_some()) { cars += 1; }
+        }
+    }
+    let negotiated = view.mod_bits & larp_net::world::DISPATCH != 0;
+    let (shared, pending, driving) = with(|s| (
+        s.mine.values().filter(|x| x.dispatch).count(),
+        s.pending.values().filter(|x| x.dispatch).count(),
+        s.mine.values().filter(|x| x.dispatch && x.driving).count()
+    ));
+    if !always && shared + pending + announced == 0 { return None; }
+    Some(format!("dispatch negotiated={negotiated} shared={shared} pending={pending} driving={driving} announced={announced} received={received} bound={bodies} cars={cars}/{drivers} looks={looks} sirens={sirens} poses={poses} applied={applied}"))
+}
+
 /// For `mod sixm npcs`.
 pub fn report(view: Option<&View>) -> String {
     let Some(view) = view else { return "not connected".into() };
     let theirs = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) != view.id).count();
-    let who = match view.population_leader {
+    let dispatch = dispatch_report(view, true).unwrap_or_default();
+    let who = match view.population_source.or(view.population_leader) {
+        Some(id) if Some(id) == view.id => "sharing our street with nearby players".into(),
         Some(l) => format!("one world with #{l} and those near"),
         None if view.population_followers > 0 => format!("one world with {} near", view.population_followers),
         None => "nobody near: our world as it is".into(),
@@ -1110,7 +1437,7 @@ pub fn report(view: Option<&View>) -> String {
     with(|s| {
         let pools = (crate::pool::peds().map_or(0, |v| v.len()), crate::pool::vehicles().map_or(0, |v| v.len()));
         let line = format!(
-            "{who}; in the game {} peds, {} vehicles; {} NPCs shared ({} driving, {} asked), {theirs} of others' here; since the start {} shares, {} of ours cleared, {} taken over",
+            "{who}; in the game {} peds, {} vehicles; {} NPCs shared ({} driving, {} asked), {theirs} of others' here; since the start {} shares, {} of ours cleared, {} taken over\n{dispatch}",
             pools.0,
             pools.1,
             s.mine.len(),
@@ -1159,7 +1486,7 @@ mod tests {
         let guid = Guid { low: 123, high: 1 };
         let mut npcs = Npcs::default();
         npcs.mine.insert(7, Mine {
-            driving: false, guid, last_sent: None, dead_since: None, remove_requested: None,
+            driving: false, dispatch: false, trip: None, guid, fired: None, last_sent: None, dead_since: None, remove_requested: None,
             looks_sender: Default::default(),
         });
         assert!(npcs.mine.get_mut(&7).unwrap().ask_remove(now));
@@ -1169,6 +1496,17 @@ mod tests {
         assert!(npcs.mine.get_mut(&7).unwrap().ask_remove(now + REMOVE_RETRY));
         npcs.refresh_owned(&[]);
         assert!(!npcs.is_shared(guid), "release the claim on removal or transfer");
+    }
+
+    #[test]
+    fn a_rejected_transfer_stays_rejected_until_removal_or_new_ownership() {
+        let mut npcs = Npcs::default();
+        npcs.rejected.insert(7, 3);
+        npcs.refresh_owned(&[(7, 1)]);
+        assert!(npcs.rejected_handoff(7, 3));
+        assert!(!npcs.rejected_handoff(7, 4));
+        npcs.refresh_owned(&[]);
+        assert!(!npcs.rejected_handoff(7, 3));
     }
 
     #[test]
@@ -1223,6 +1561,42 @@ mod tests {
         let near = [(2, Vector3::new(SAME_SPOT - 0.1, 0.0, 0.0))];
         assert!(!near_replica(&near, 3, here, SAME_SPOT));
         assert!(near_replica(&near, 2, here, SAME_SPOT));
+    }
+
+    #[test]
+    fn local_population_uses_the_driver_even_when_the_passenger_joined_first() {
+        let players = [(1, [0.; 3]), (2, [1., 0., 0.])];
+        let driver = &players[1..];
+        let at = Vector3::new(5., 0., 0.);
+        assert_eq!(source_at(&players, &[], at), Some(1));
+        assert_eq!(source_at(&players, driver, at), Some(2));
+        // Outside the assignment the established per-spot rule still applies.
+        assert_eq!(source_at(&players, driver, Vector3::new(5., 0., 6.)), Some(1));
+        assert_eq!(source_at(&players, driver, Vector3::new(-199., 0., 0.)), Some(1));
+    }
+
+    #[test]
+    fn local_population_neighbours_agree_at_a_junction() {
+        let players = [(1, [0.; 3]), (2, [100., 0., 0.])];
+        for sources in [players, [players[1], players[0]]] {
+            assert_eq!(source_at(&players, &sources, Vector3::new(50., 0., 0.)), Some(1));
+            assert_eq!(source_at(&players, &sources, Vector3::new(60., 0., 0.)), Some(2));
+        }
+    }
+
+    #[test]
+    fn local_population_stops_using_a_stale_or_distant_street() {
+        let here = Vector3::default();
+        let other = Vector3::new(80., 0., 0.);
+        let at = |age| Some((other, age));
+        assert_eq!(local_source(7, here, Some(7), None), Some((7, here)));
+        assert_eq!(local_source(7, here, Some(9), at(REPLICA_MAX_AGE)), Some((9, other)));
+        assert_eq!(local_source(7, here, None, at(Duration::ZERO)), None);
+        assert_eq!(local_source(7, here, Some(9), None), None);
+        assert_eq!(local_source(7, here, Some(9), at(Duration::from_secs(3))), None);
+        for observer in [Vector3::new(-61., 0., 0.), Vector3::new(80., 0., 6.)] {
+            assert_eq!(local_source(7, observer, Some(9), at(Duration::ZERO)), None);
+        }
     }
 
     #[test]

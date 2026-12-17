@@ -1619,9 +1619,11 @@ pub fn tick(m: &Mod) {
     pvp_frame(m, &view, body, action, aimed);
     crate::timed(m, "net/vehtrace", crate::vehtrace::report);
     if view.id.is_some() {
+        crate::vehicle_looks::begin_frame();
         if !crate::story::active(m) {
             hits.extend(crate::timed(m, "net/npc_clones", || puppets::tick_npcs(m, &view)));
         }
+        let quiet = action.is_none() && !firing && hits.is_empty() && throws.is_empty();
         if combat::still_alive(m, body) {
             for (actor, target) in throws {
                 if Some(actor) == body { combat::confirm_throw(m, client, actor, action, target); }
@@ -1637,7 +1639,11 @@ pub fn tick(m: &Mod) {
         // Bodies: each pose names its rig and goes only on a puppet of the
         // same one; the others keep the engine's own animation.
         if let Some(me) = game::player_ped(m) {
-            crate::low_fps::span("poses", || crate::pose::tick(m, me, client, &view));
+            let idle = quiet && body == Some(me) && n.send_gate.last_state().is_some_and(|s| {
+                sample_clock().wrapping_sub(s.time) <= 100 && s.flags == 0 && s.vehicle == 0
+                    && s.speed.abs() <= 0.05 && s.velocity.iter().all(|v| v.abs() <= 0.05)
+            });
+            crate::low_fps::span("poses", || crate::pose::tick(m, me, client, &view, idle));
         }
         combat::fall::finish(m, &view);
     }
