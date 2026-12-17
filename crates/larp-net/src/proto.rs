@@ -904,6 +904,10 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// Sent to the new driver owner between the vehicle and officer grants.
+    PatrolReturn { officer: u32, car: u32 },
+    /// A visual link for observers after both original grants. Neither owner changes.
+    PatrolParked { officer: u32, car: u32 },
     /// SHARED_WANTED only. A higher level from another confirmed occupant.
     Wanted { object: u32, from: u32, level: u8 },
     Thing { item: SmallThing },
@@ -1816,6 +1820,17 @@ async fn read_sized<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_and_returned_vehicles_have_distinct_messages() {
+        for (msg, json) in [
+            (ServerMsg::PatrolParked { officer: 7, car: 8 }, r#"{"t":"patrol_parked","officer":7,"car":8}"#),
+            (ServerMsg::PatrolReturn { officer: 7, car: 8 }, r#"{"t":"patrol_return","officer":7,"car":8}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ServerMsg>(json).unwrap(), msg);
+        }
+    }
 
     #[test]
     fn writer_counts_escaped_bytes_and_respects_each_reader_limit() {
