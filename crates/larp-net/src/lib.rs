@@ -1588,6 +1588,40 @@ mod tests {
         assert!(!c.events().iter().chain(a.events().iter()).any(|e| matches!(e, Event::Impact { .. })), "nor anyone else");
     }
 
+    #[test]
+    fn a_hit_after_a_teleport_uses_the_new_position_even_without_a_body_pose() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "arriving", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "waiting", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 1).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 1).id.unwrap();
+        let state = PlayerState { seq: 1, health: 200, ..Default::default() };
+        b.send_state(state);
+        wait_for(&a, |v| v.states.contains_key(&ib));
+        for (seq, x) in [(1, 45.), (2, 2.)] {
+            a.send_state(PlayerState { seq, pos: [x, 0., 0.], ..state });
+            wait_for(&b, |v| v.states.get(&ia).is_some_and(|(s, _)| s.pos[0] == x));
+            let hit = Impact::hit(ib, ImpactKind::Melee, 20, 0, [0.; 3]);
+            a.impact(hit);
+            // Same ordered stream. Count every impact up to the following swing.
+            a.melee(Some(ib));
+            let mut hits = Vec::new();
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut swing = false;
+                for e in b.events() {
+                    if matches!(e, Event::Melee { from, .. } if from == ia) { swing = true; }
+                    if matches!(e, Event::Impact { .. }) { hits.push(e); }
+                }
+                if swing { break; }
+                assert!(Instant::now() < end, "swing did not arrive");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if seq == 1 { assert!(hits.is_empty()); }
+            else { assert_eq!(hits, [Event::Impact { from: ia, impact: hit }]); }
+        }
+    }
+
     /// The server's resources see each impact and may cancel it.
     #[test]
     fn resources_may_cancel_impacts() {
